@@ -1,0 +1,33 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mise run doctor*)",
+      "Bash(mise run whitespace*)",
+      "Bash(mise run check*)",
+      "Bash(mise run lint*)",
+      "Bash(mise run test*)",
+      "Bash(mise run build*)",
+      "Bash(mise run verify*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)",
+      "Bash(git branch --show-current*)",
+      "Bash(git branch -l*)",
+      "Bash(git branch -a*)",
+      "Bash(gh pr view*)",
+      "Bash(gh pr checks*)",
+      "Bash(gh pr list*)",
+      "Bash(gh run view*)"
+    ],
+    "deny": [
+      "Bash(git*reset --hard*)",
+      "Bash(git*clean -*f*)",
+      "Bash(git*clean --force*)",
+      "Bash(git*push*--force*)",
+      "Bash(git*push* -f*)",
+      "Bash(git*push* main*)",
+      "Bash(git*push*:main*)",
+      "Bash(git*push*refs/heads/main*)"
+    ]
+  }
+}

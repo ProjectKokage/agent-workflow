@@ -1,0 +1,14 @@
+[tools]
+lefthook = "2"
+
+[tasks."test:lefthook"]
+description = "Run guardrail mutation tests against templates/lefthook.yml"
+run = "bash tests/test-lefthook.sh"
+
+[tasks."test:output-gate"]
+description = "Run unit tests for templates/output-gate-stop.py"
+run = "python3 -B -m unittest discover -s tests -p 'test_*.py' -v"
+
+[tasks.test]
+description = "Run all workflow guardrail and template tests"
+depends = ["test:lefthook", "test:output-gate"]

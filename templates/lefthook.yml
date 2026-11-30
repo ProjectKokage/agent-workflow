@@ -1,0 +1,105 @@
+pre-commit:
+  parallel: true
+  commands:
+    branch-guard:
+      run: |
+        branch="$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD)"
+        if printf '%s' "$branch" | grep -qiE '^codex'; then
+          echo "error: branch '$branch' must not start with 'codex'. Rename it first." >&2
+          exit 1
+        fi
+        if [ "$branch" = "main" ] && git rev-parse --verify --quiet origin/main >/dev/null; then
+          echo "error: direct commits on 'main' are blocked. Create a task branch first." >&2
+          exit 1
+        fi
+    immutable-migrations:
+      run: |
+        base=""
+        if git rev-parse --verify --quiet origin/main >/dev/null; then
+          base="origin/main"
+        elif git rev-parse --verify --quiet main >/dev/null; then
+          base="main"
+        fi
+        [ -n "$base" ] || exit 0
+        staged="$(git diff --cached --name-only --no-renames --diff-filter=MDT -- 'migrations/*.sql')"
+        [ -n "$staged" ] || exit 0
+        printf '%s\n' "$staged" | while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          if git cat-file -e "${base}:${f}" 2>/dev/null; then
+            echo "error: committed migration '${f}' already exists on ${base} and is immutable. Add a new migration instead." >&2
+            exit 1
+          fi
+        done
+    diff-check:
+      run: git diff --cached --check
+    lint-staged:
+      glob: '*.{js,ts,svelte,json,css,html,md,yml,yaml}'
+      run: mise run lint:file -- {staged_files}
+
+commit-msg:
+  commands:
+    no-ai-attribution:
+      run: |
+        pattern='Co-Authored-By:.*(Claude|Anthropic|Codex|Gemini|Copilot|noreply@anthropic)|Generated with \[?(Claude|Codex|Gemini|Copilot)|Claude-Session'
+        if grep -qiE "$pattern" "{1}"; then
+          echo "error: AI attribution trailers are blocked in commit messages." >&2
+          exit 1
+        fi
+
+pre-push:
+  # lefthook skips a pre-push command when the push changes no files, unless
+  # the command uses {files}. This file set and the reference on the first line
+  # of the script keep the guard running for every push.
+  files: git ls-files lefthook.yml
+  commands:
+    push-guard:
+      use_stdin: true
+      run: |
+        # Keeps lefthook from skipping this guard: {files}
+        # Checks exactly the commits being pushed. The full `mise run verify`
+        # runs before a PR is opened (see AGENTS.md).
+        zero="0000000000000000000000000000000000000000"
+        base=""
+        if git rev-parse --verify --quiet origin/main >/dev/null; then
+          base="origin/main"
+        fi
+        while read -r local_ref local_oid remote_ref remote_oid; do
+          [ -n "${remote_ref:-}" ] || continue
+          remote_branch="${remote_ref#refs/heads/}"
+          local_branch="${local_ref#refs/heads/}"
+          if [ "$remote_ref" = "refs/heads/main" ]; then
+            if [ "$local_oid" = "$zero" ]; then
+              echo "error: deleting remote 'main' is blocked." >&2
+            else
+              echo "error: direct push to 'main' is blocked. Open a PR from a task branch." >&2
+            fi
+            exit 1
+          fi
+          [ "$local_oid" != "$zero" ] || continue
+          if [ "$local_ref" = "refs/heads/main" ]; then
+            echo "error: pushing local 'main' is blocked. Push a task branch instead." >&2
+            exit 1
+          fi
+          for b in "$remote_branch" "$local_branch"; do
+            if printf '%s' "$b" | grep -qiE '^codex'; then
+              echo "error: branch '${b}' must not start with 'codex'." >&2
+              exit 1
+            fi
+          done
+          [ -n "$base" ] || continue
+          if ! git diff --check "${base}...${local_oid}"; then
+            echo "error: whitespace errors in the commits pushed to '${remote_branch}'." >&2
+            exit 1
+          fi
+          changed="$(git diff --name-only --no-renames --diff-filter=MDT "${base}...${local_oid}" -- 'migrations/*.sql')"
+          if [ -n "$changed" ]; then
+            echo "error: the push changes migrations already on ${base}; add a new migration instead:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+          attr_pattern='Co-Authored-By:.*(Claude|Anthropic|Codex|Gemini|Copilot|noreply@anthropic)|Generated with \[?(Claude|Codex|Gemini|Copilot)|Claude-Session'
+          if git log --format=%B "${base}..${local_oid}" | grep -qiE "$attr_pattern"; then
+            echo "error: pushed commits contain blocked AI attribution trailers." >&2
+            exit 1
+          fi
+        done
