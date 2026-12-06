@@ -808,11 +808,6 @@ def load_and_validate_bundle(
     errors: list[str] = []
     current_section: str | None = None
     i = 0
-    keyword_fields = {
-        (_normalize_section_heading(name), spec["labels"]["keywords"])
-        for spec in APP_STORE_LOCALE_SPECS
-        for name in (spec["section"], *spec["aliases"])
-    }
     total_blocks = 0
     while i < len(lines):
         line = lines[i]
@@ -848,7 +843,7 @@ def load_and_validate_bundle(
             content = "\n".join(block_lines)
             total_blocks += 1
             if update_counts:
-                count = len(content.encode("utf-8")) if (current_section, label) in keyword_fields else _utf16_code_unit_len(content)
+                count = _utf16_code_unit_len(content)
                 out_lines[i] = f"{prefix}{count}/{limit}{suffix}"
             if any(existing == label for existing, _limit, _content in sections[current_section]):
                 errors.append(f"DUPLICATE FIELD '**{label}**' in '## {current_section}'")
@@ -869,7 +864,7 @@ def load_and_validate_bundle(
         if not value.strip():
             errors.append(f"EMPTY FIELD [{section}] {label}")
             return
-        count = len(value.encode("utf-8")) if is_keywords else _utf16_code_unit_len(value)
+        count = _utf16_code_unit_len(value)
         if count > max_len:
             errors.append(
                 f"LIMIT EXCEEDED [{section}] {label}: {count}/{max_len}"

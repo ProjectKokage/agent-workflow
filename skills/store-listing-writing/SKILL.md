@@ -126,7 +126,7 @@ store-listing-sync --bundle-dir BUNDLE --update-counts
 The check enforces each field's limit, the app's retired terms, phrases and
 patterns, and the store rules. Some rules are easy to break:
 
-- **Keywords:** App Store keywords count UTF-8 bytes (100), not characters.
+- **Keywords:** App Store keywords allow 100 characters, commas included.
   Separate them with ASCII commas and no spaces. Don't repeat words already
   in the name or subtitle.
 - **Promotional text** can change without a release; put time-bound news

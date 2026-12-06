@@ -47,8 +47,7 @@ store-listing-sync --bundle-dir BUNDLE --store app-store --mode apply
 | `BUNDLE/listing_copy.md`, `BUNDLE/upload/` | Check and sync |
 | `--secrets-dir` or `$STORE_SECRETS_DIR` | App Store Connect `.p8` key with `asc_issuer_id.txt`; Google Play service account `.json` |
 
-The tool keeps the store rules: field limits, App Store keyword separators and
-byte counts, image sizes and counts, and Apple names that Google Play listings
+The tool keeps the store rules: field limits, App Store keyword separators, image sizes and counts, and Apple names that Google Play listings
 must not use. Each app keeps its own rules in `store/listing_rules.json`:
 
 ```json

@@ -567,7 +567,7 @@ class StoreListingUnitTests(unittest.TestCase):
                 ssl.load_and_validate_bundle(bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0")
             phone.write_bytes(original)
 
-            bad_md = rewritten.replace("avatar,VRM", "avatar,VRM," + "猫" * 34)
+            bad_md = rewritten.replace("avatar,VRM", "avatar,VRM," + "猫" * 100)
             (bundle_dir / "listing_copy.md").write_text(bad_md, encoding="utf-8")
             with self.assertRaisesRegex(ssl.StoreSyncError, "LIMIT EXCEEDED"):
                 ssl.load_and_validate_bundle(bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0")
@@ -1550,8 +1550,8 @@ class StoreListingUnitTests(unittest.TestCase):
             self.assertEqual(len(bundle.google_play_locales), 4)
             rewritten = listing.read_text(encoding="utf-8")
             self.assertIn("**Name** (28/30; bare `Kokage` is 6/30 if available)", rewritten)
-            # Keywords under an alias heading still count UTF-8 bytes.
-            self.assertIn("**キーワード** (22/100)", rewritten)
+            # Keywords count characters, as App Store Connect does, not UTF-8 bytes (22).
+            self.assertIn("**キーワード** (14/100)", rewritten)
 
             def problems(edit: Any) -> str:
                 listing.write_text(edit(rewritten), encoding="utf-8")
@@ -1559,6 +1559,15 @@ class StoreListingUnitTests(unittest.TestCase):
                     ssl.load_and_validate_bundle(bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0",
                                                  rules=TEST_RULES)
                 return str(ctx.exception)
+
+            # 100 Japanese characters (300 UTF-8 bytes) fit; 101 do not.
+            fits = ",".join(["スキャン"] * 20) + "ン"
+            self.assertEqual((len(fits), len(fits.encode("utf-8"))), (100, 262))
+            listing.write_text(rewritten.replace("AI,VRM,3D,チャット", fits), encoding="utf-8")
+            ssl.load_and_validate_bundle(bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0",
+                                         rules=TEST_RULES)
+            msg = problems(lambda t: t.replace("AI,VRM,3D,チャット", fits + "ン"))
+            self.assertIn("LIMIT EXCEEDED [App Store: Japanese (ja)] キーワード: 101/100", msg)
 
             msg = problems(lambda t: t.replace("本地或云端语音聊天", "<PUBLIC_SUPPORT_URL>").replace(
                 "Talk with a 3D AI character", "PENDING_OWNER_PRICE Talk"))
