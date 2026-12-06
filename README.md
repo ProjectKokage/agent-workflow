@@ -54,6 +54,13 @@ To reference from a project's `apm.yml`, add `ProjectKokage/agent-workflow` unde
 | `pr-review-adversarial` | Fresh-context proof-gated audit that proves runtime breakage, concurrency/idempotency bugs, and silent test skips while dropping unproven speculation |
 | `worktree-flow` | Fresh `origin/main` worktree creation, non-`codex*` branch naming, and safe pruning |
 | `cross-repo-impact` | Cross-repo dependency matrix across `kokage`, `kokage-cloud`, `kokage.cloud`, `kokage_website`, and `minori` |
+| `store-listing-writing` | Tone, store scope, privacy claims, the `listing_copy.md` format and the offline check for App Store and Google Play listings |
+
+## Packages
+
+| Package | Purpose |
+|---|---|
+| [`store-listing`](store-listing/README.md) | Compose store screenshots and check, stage or verify listings through the App Store Connect and Google Play APIs; each app keeps its own rules in `store/listing_rules.json` |
 
 ## License
 
