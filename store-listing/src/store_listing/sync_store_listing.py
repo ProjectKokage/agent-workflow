@@ -39,7 +39,10 @@ APP_STORE_ALLOWED_DIMENSIONS: dict[str, tuple[tuple[int, int], ...]] = {
     "APP_IPHONE_61": ((1206, 2622), (1179, 2556)),
     "APP_IPAD_PRO_3GEN_129": ((2064, 2752), (2048, 2732)),
 }
-APP_STORE_EDITABLE_STATES = frozenset({"PREPARE_FOR_SUBMISSION"})
+# Apple lets metadata change while a version is being prepared or after a rejection.
+APP_STORE_EDITABLE_STATES = frozenset(
+    {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED"}
+)
 APP_STORE_LIVE_STATES = frozenset({"READY_FOR_SALE", "READY_FOR_DISTRIBUTION"})
 
 MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -69,6 +72,9 @@ GOOGLE_PLAY_FORBIDDEN_ASCII_TERMS = (
     "Apple",
     "iPhone",
     "iPad",
+    "iPadOS",
+    "iOS",
+    "macOS",
     "Mac",
     "HomeKit",
     "offer code",
@@ -84,7 +90,10 @@ GOOGLE_PLAY_FORBIDDEN_CJK_TERMS = (
     "靜音模式",
 )
 
-SEMVER_IN_LABEL_RE = re.compile(r"(?<!\d)(\d+\.\d+\.\d+)(?!\d)")
+# Text an author left for the owner to fill in before the listing ships.
+UNRESOLVED_PLACEHOLDER_RE = re.compile(r"<PUBLIC_[A-Z0-9_]+>|PENDING_OWNER_[A-Z0-9_]+")
+# A version such as 1.2.3, but not part of a longer dotted number such as 1.2.3.4.
+SEMVER_IN_LABEL_RE = re.compile(r"(?<![\d.])(\d+\.\d+\.\d+)(?![\d.])")
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -96,6 +105,7 @@ APP_STORE_LOCALE_SPECS = (
         "key": "ja",
         "locale": "ja",
         "section": "App Store: Japanese",
+        "aliases": ("App Store: Japanese (ja)",),
         "folder": "Japanese",
         "labels": {
             "name": "名前",
@@ -105,12 +115,12 @@ APP_STORE_LOCALE_SPECS = (
             "description": "説明",
         },
         "whats_new_prefix": "このバージョンの新機能",
-        "url_prefix": "/ja",
     },
     {
         "key": "en",
         "locale": "en-US",
         "section": "App Store: English (U.S.)",
+        "aliases": ("App Store: English (en-US)", "App Store: English (United States)"),
         "folder": "English",
         "labels": {
             "name": "Name",
@@ -120,12 +130,12 @@ APP_STORE_LOCALE_SPECS = (
             "description": "Description",
         },
         "whats_new_prefix": "What's New",
-        "url_prefix": "",
     },
     {
         "key": "zhs",
         "locale": "zh-Hans",
         "section": "App Store: Chinese (Simplified)",
+        "aliases": ("App Store: Chinese (Simplified, zh-Hans)",),
         "folder": "Chinese (Simplified)",
         "labels": {
             "name": "名称",
@@ -135,12 +145,12 @@ APP_STORE_LOCALE_SPECS = (
             "description": "描述",
         },
         "whats_new_prefix": "此版本的新内容",
-        "url_prefix": "/zh-hans",
     },
     {
         "key": "zht",
         "locale": "zh-Hant",
         "section": "App Store: Chinese (Traditional)",
+        "aliases": ("App Store: Chinese (Traditional, zh-Hant)",),
         "folder": "Chinese (Traditional)",
         "labels": {
             "name": "名稱",
@@ -150,7 +160,6 @@ APP_STORE_LOCALE_SPECS = (
             "description": "描述",
         },
         "whats_new_prefix": "此版本的新功能",
-        "url_prefix": "/zh-hant",
     },
 )
 
@@ -159,6 +168,7 @@ GOOGLE_PLAY_LOCALE_SPECS = (
         "key": "ja",
         "locale": "ja-JP",
         "section": "Google Play: Japanese",
+        "aliases": ("Google Play: Japanese (ja-JP)",),
         "folder": "Japanese",
         "labels": {
             "title": "アプリ名",
@@ -171,6 +181,7 @@ GOOGLE_PLAY_LOCALE_SPECS = (
         "key": "en",
         "locale": "en-US",
         "section": "Google Play: English (United States)",
+        "aliases": ("Google Play: English (en-US)", "Google Play: English (U.S.)"),
         "folder": "English",
         "labels": {
             "title": "App name",
@@ -183,6 +194,7 @@ GOOGLE_PLAY_LOCALE_SPECS = (
         "key": "zhs",
         "locale": "zh-CN",
         "section": "Google Play: Chinese (Simplified, zh-CN)",
+        "aliases": ("Google Play: Chinese (Simplified)",),
         "folder": "Chinese (Simplified)",
         "labels": {
             "title": "应用名称",
@@ -195,6 +207,7 @@ GOOGLE_PLAY_LOCALE_SPECS = (
         "key": "zht",
         "locale": "zh-TW",
         "section": "Google Play: Chinese (Traditional, zh-TW)",
+        "aliases": ("Google Play: Chinese (Traditional)",),
         "folder": "Chinese (Traditional)",
         "labels": {
             "title": "應用程式名稱",
@@ -231,19 +244,109 @@ class StoreHttpError(StoreSyncError):
 
 
 def _safe_url_for_log(url: str) -> str:
-    parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or ""
-    if parts.port:
-        host = f"{host}:{parts.port}"
-    return f"{parts.scheme}://{host}{parts.path}"
+    """Scheme, host, port and path only: never a query, fragment or userinfo."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        if port is not None:
+            host = f"{host}:{port}"
+        return f"{parts.scheme}://{host}{parts.path}"
+    except ValueError:
+        return "<invalid-url>"
 
 
-def _require_https_url(url: str, *, context: str) -> None:
-    parts = urllib.parse.urlsplit(url)
+def _parse_strict_https_url(url: Any, *, context: str) -> tuple[str, int]:
+    """Return the lower-case host and port of a canonical HTTPS URL.
+
+    Refuses whitespace and control characters, userinfo, backslashes, bad ports
+    and any netloc that does not read back exactly as host[:port], so the host
+    the tool checks is the host the request reaches.
+    """
+    if not isinstance(url, str) or not url:
+        raise StoreSyncError(f"Empty or non-string URL for {context}")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+        raise StoreSyncError(
+            f"Refusing URL containing whitespace or control characters for {context}: "
+            f"{_safe_url_for_log(url)}"
+        )
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise StoreSyncError(f"Malformed URL for {context}: {_safe_url_for_log(url)}") from None
     if parts.scheme != "https" or not parts.hostname:
         raise StoreSyncError(
             f"Refusing non-HTTPS URL for {context}: {_safe_url_for_log(url)}"
         )
+    if (parts.username is not None or parts.password is not None
+            or "@" in parts.netloc or "\\" in parts.netloc):
+        raise StoreSyncError(
+            f"Refusing URL with userinfo or disallowed netloc characters for {context}: "
+            f"{_safe_url_for_log(url)}"
+        )
+    try:
+        port = parts.port
+    except ValueError:
+        raise StoreSyncError(f"Invalid port in URL for {context}: {_safe_url_for_log(url)}") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise StoreSyncError(f"Out-of-range port in URL for {context}: {_safe_url_for_log(url)}")
+    host = parts.hostname.lower()
+    shown_host = f"[{host}]" if ":" in host else host
+    if parts.netloc.lower() != (shown_host if port is None else f"{shown_host}:{port}"):
+        raise StoreSyncError(f"Malformed netloc in URL for {context}: {_safe_url_for_log(url)}")
+    return host, 443 if port is None else port
+
+
+def _require_https_url(url: str, *, context: str) -> None:
+    _parse_strict_https_url(url, context=context)
+
+
+def _https_origin(url: str, *, context: str) -> str:
+    """https://host or https://host:port, with the default port left out."""
+    host, port = _parse_strict_https_url(url, context=context)
+    shown_host = f"[{host}]" if ":" in host else host
+    return f"https://{shown_host}" if port == 443 else f"https://{shown_host}:{port}"
+
+
+def _optional_https_url(raw: Any, *, field: str, source: Path | str) -> str | None:
+    """A configured URL, or None when it is absent, empty or a PENDING_* placeholder."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise StoreSyncError(f"Invalid non-string URL for {field} in {source}")
+    value = raw.strip()
+    if not value or value.startswith("PENDING_"):
+        return None
+    _parse_strict_https_url(value, context=f"{field} in {source}")
+    return value
+
+
+def _parse_json_object(raw: bytes, *, context: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise StoreSyncError(f"Malformed JSON for {context}: {e}") from None
+    if not isinstance(parsed, dict):
+        raise StoreSyncError(f"Expected a JSON object for {context}")
+    return parsed
+
+
+def _load_json_object_file(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise StoreSyncError(f"Failed to read {path}: {e}") from None
+    return _parse_json_object(raw, context=str(path))
+
+
+def _normalize_section_heading(raw: str) -> str:
+    """`## App Store: Japanese (`ja`)` and `## App Store: Japanese (ja)` read the same."""
+    return re.sub(r"\s+", " ", raw.replace("`", "").strip())
 
 
 @dataclass(frozen=True)
@@ -268,7 +371,7 @@ class ListingRules:
         path = repo_root / "store" / "listing_rules.json"
         if not path.is_file():
             return cls()
-        return cls.from_json(json.loads(path.read_text(encoding="utf-8")), source=str(path))
+        return cls.from_json(_load_json_object_file(path), source=str(path))
 
     @classmethod
     def from_json(cls, data: Any, *, source: str = "listing rules") -> ListingRules:
@@ -298,10 +401,10 @@ class ListingRules:
         prefixes = data.get("marketingPathPrefixes")
         if prefixes is not None:
             if (not isinstance(prefixes, dict)
-                    or not set(prefixes) <= set(LOCALE_KEYS)
+                    or not set(locales) <= set(prefixes) <= set(LOCALE_KEYS)
                     or not all(isinstance(v, str) and (v == "" or re.fullmatch(r"(/[a-z0-9-]+)+", v))
                                for v in prefixes.values())):
-                raise fail("'marketingPathPrefixes' maps locale keys to '' or paths such as '/ja'")
+                raise fail("'marketingPathPrefixes' maps every listed locale to '' or a path such as '/ja'")
 
         patterns: list[ForbiddenPattern] = []
         raw_patterns = data.get("forbiddenPatterns", [])
@@ -332,10 +435,12 @@ class ListingRules:
             copyright_holder=holder.strip() if holder else None,
         )
 
-    def url_prefix(self, spec: dict[str, Any]) -> str:
-        if self.marketing_path_prefixes and spec["key"] in self.marketing_path_prefixes:
-            return self.marketing_path_prefixes[spec["key"]]
-        return spec["url_prefix"]
+    def path_prefix(self, locale_key: str) -> str | None:
+        """The locale's marketing path prefix, or None to use common.json URLs as they are."""
+        if self.marketing_path_prefixes is None:
+            return None
+        return self.marketing_path_prefixes[locale_key]
+
 
 
 @dataclass(frozen=True)
@@ -343,6 +448,12 @@ class StoreMetadataConfig:
     ios_bundle_id: str | None
     android_package: str | None
     marketing_origin: str | None
+    marketing_url: str | None = None
+    privacy_url: str | None = None
+    support_url: str | None = None
+    privacy_url_override: str | None = None
+    support_url_override: str | None = None
+    distributing_entity: str | None = None
 
     @classmethod
     def load(
@@ -353,41 +464,61 @@ class StoreMetadataConfig:
         ios_bundle_id: str | None = None,
         android_package: str | None = None,
         marketing_origin: str | None = None,
+        privacy_url: str | None = None,
+        support_url: str | None = None,
+        require_marketing_origin: bool = True,
     ) -> StoreMetadataConfig:
         common_path = repo_root / "store" / "metadata" / "common.json"
         file_ios: str | None = None
         file_android: str | None = None
-        file_origin: str | None = None
+        file_marketing: str | None = None
+        file_privacy: str | None = None
+        file_support: str | None = None
+        distributing_entity: str | None = None
         if common_path.is_file():
-            data = json.loads(common_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise StoreSyncError(f"Invalid JSON object in {common_path}")
-            file_ios = data.get("iosBundleIdentifier")
-            file_android = data.get("androidApplicationId")
-            urls = data.get("urls")
-            if isinstance(urls, dict) and isinstance(urls.get("marketing"), str):
-                parsed = urllib.parse.urlsplit(urls["marketing"].strip())
-                if parsed.scheme != "https" or not parsed.hostname:
-                    raise StoreSyncError(
-                        f"Invalid marketing URL in {common_path}: {urls['marketing']}"
-                    )
-                host = (
-                    f"{parsed.hostname}:{parsed.port}"
-                    if parsed.port
-                    else parsed.hostname
-                )
-                file_origin = f"{parsed.scheme}://{host}"
+            data = _load_json_object_file(common_path)
 
+            def optional_string(key: str) -> str | None:
+                value = data.get(key)
+                if value is None:
+                    return None
+                if not isinstance(value, str):
+                    raise StoreSyncError(f"Invalid {key} in {common_path}: expected a string")
+                return value.strip() or None
+
+            file_ios = optional_string("iosBundleIdentifier")
+            file_android = optional_string("androidApplicationId")
+            distributing_entity = optional_string("distributingEntity")
+            urls = data.get("urls")
+            if urls is not None and not isinstance(urls, dict):
+                raise StoreSyncError(f"Invalid urls in {common_path}: expected an object")
+            urls = urls or {}
+            file_marketing = _optional_https_url(
+                urls.get("marketing"), field="urls.marketing", source=common_path
+            )
+            file_privacy = _optional_https_url(
+                urls.get("privacy"), field="urls.privacy", source=common_path
+            )
+            file_support = _optional_https_url(
+                urls.get("support"), field="urls.support", source=common_path
+            )
+
+        cli_marketing = _optional_https_url(
+            marketing_origin, field="--marketing-origin", source="the command line"
+        )
         resolved_ios = ios_bundle_id or file_ios
         resolved_android = android_package or file_android
-        resolved_origin = (marketing_origin or file_origin or "").rstrip("/") or None
+        resolved_marketing = cli_marketing or file_marketing
+        resolved_origin = (
+            _https_origin(resolved_marketing, context="marketing URL") if resolved_marketing else None
+        )
 
         if store in ("all", "app-store"):
             if not resolved_ios:
                 raise StoreSyncError(
                     "Missing iOS bundle ID; supply --ios-bundle-id or store/metadata/common.json"
                 )
-            if not resolved_origin or not resolved_origin.startswith("https://"):
+            if require_marketing_origin and not resolved_origin:
                 raise StoreSyncError(
                     "Missing HTTPS marketing origin; supply --marketing-origin or store/metadata/common.json"
                 )
@@ -399,13 +530,37 @@ class StoreMetadataConfig:
             ios_bundle_id=resolved_ios,
             android_package=resolved_android,
             marketing_origin=resolved_origin,
+            marketing_url=resolved_marketing,
+            privacy_url=file_privacy,
+            support_url=file_support,
+            privacy_url_override=_optional_https_url(
+                privacy_url, field="--privacy-url", source="the command line"
+            ),
+            support_url_override=_optional_https_url(
+                support_url, field="--support-url", source="the command line"
+            ),
+            distributing_entity=distributing_entity,
         )
 
-    def app_store_urls(self, url_prefix: str) -> tuple[str, str, str]:
-        if not self.marketing_origin:
-            raise StoreSyncError("Missing marketing origin for App Store URLs")
-        base = f"{self.marketing_origin}{url_prefix}"
-        return f"{base}/", f"{base}/privacy/", f"{base}/support/"
+    def app_store_urls(self, path_prefix: str | None) -> tuple[str | None, str | None, str | None]:
+        """Marketing, privacy and support URLs for one App Store locale.
+
+        With a path prefix (from marketingPathPrefixes) they are derived from the
+        marketing origin; without one they are the configured URLs as they are.
+        None means the URL is not set yet and is left out of every request.
+        """
+        if path_prefix is not None:
+            if not self.marketing_origin:
+                raise StoreSyncError("Missing marketing origin for App Store URLs")
+            base = f"{self.marketing_origin}{path_prefix}"
+            marketing, privacy, support = f"{base}/", f"{base}/privacy/", f"{base}/support/"
+        else:
+            marketing, privacy, support = self.marketing_url, self.privacy_url, self.support_url
+        return (
+            marketing,
+            self.privacy_url_override or privacy,
+            self.support_url_override or support,
+        )
 
 
 @dataclass(frozen=True)
@@ -437,9 +592,9 @@ class AppStoreLocaleBundle:
     promotional_text: str
     description: str
     whats_new: str
-    privacy_policy_url: str
-    support_url: str
-    marketing_url: str
+    privacy_policy_url: str | None
+    support_url: str | None
+    marketing_url: str | None
     screenshots: dict[str, list[StoreImageAsset]]
 
 
@@ -489,8 +644,8 @@ def read_default_version(repo_root: Path) -> str:
                 return m.group(1)
     pkg_json = repo_root / "package.json"
     if pkg_json.is_file():
-        data = json.loads(pkg_json.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("version"), str):
+        data = _load_json_object_file(pkg_json)
+        if isinstance(data.get("version"), str):
             m = re.match(r"^(\d+\.\d+\.\d+)", data["version"].strip())
             if m:
                 return m.group(1)
@@ -501,6 +656,26 @@ def read_default_version(repo_root: Path) -> str:
 
 def _utf16_code_unit_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
+
+
+def _check_png_chunks(data: bytes, path: Path) -> None:
+    """Chunk checks Pillow skips: Pillow stops reading PNG metadata at the first
+    IDAT, so it misses a tRNS chunk after it, and it accepts an IEND with data."""
+    offset = 8
+    while True:
+        if offset + 12 > len(data):
+            raise StoreSyncError(f"Truncated PNG chunk header at byte {offset} in {path}")
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        chunk_type = data[offset + 4:offset + 8]
+        if offset + 12 + length > len(data):
+            raise StoreSyncError(f"Truncated PNG chunk {chunk_type!r} in {path}")
+        if chunk_type == b"tRNS":
+            raise StoreSyncError(f"PNG contains tRNS transparency chunk in {path}")
+        if chunk_type == b"IEND":
+            if length != 0:
+                raise StoreSyncError(f"Invalid PNG IEND length {length} in {path}")
+            return
+        offset += 12 + length
 
 
 def inspect_store_image(
@@ -537,6 +712,8 @@ def inspect_store_image(
                 raise StoreSyncError(f"PNG contains tRNS transparency chunk in {path}")
             content_type = Image.MIME[image.format]
             image.verify()
+        if is_png:
+            _check_png_chunks(data, path)
         # verify() checks PNG chunks; decoding also catches incomplete pixel data.
         with Image.open(io.BytesIO(data)) as image:
             image.load()
@@ -624,18 +801,27 @@ def load_and_validate_bundle(
 
     lines = listing_path.read_text(encoding="utf-8").splitlines()
     out_lines = list(lines)
-    header_re = re.compile(r"^(\*\*([^*]+)\*\*\s*\()(\d+)/(\d+)(\).*)$")
+    # **Label** (N/LIMIT) or an annotated header such as **Name** (18/30; note).
+    header_re = re.compile(r"^(\*\*([^*]+)\*\*\s*\()(\d+)/(\d+)([^)]*\).*)$")
 
     sections: dict[str, list[tuple[str, int, str]]] = {}
+    errors: list[str] = []
     current_section: str | None = None
     i = 0
-    keyword_fields = {(spec["section"], spec["labels"]["keywords"]) for spec in APP_STORE_LOCALE_SPECS}
+    keyword_fields = {
+        (_normalize_section_heading(name), spec["labels"]["keywords"])
+        for spec in APP_STORE_LOCALE_SPECS
+        for name in (spec["section"], *spec["aliases"])
+    }
     total_blocks = 0
     while i < len(lines):
         line = lines[i]
         if line.startswith("## "):
-            current_section = line[3:].strip()
-            sections.setdefault(current_section, [])
+            current_section = _normalize_section_heading(line[3:])
+            if current_section in sections:
+                errors.append(f"DUPLICATE SECTION '## {current_section}'")
+            else:
+                sections[current_section] = []
             i += 1
             continue
         m = header_re.match(line)
@@ -664,12 +850,12 @@ def load_and_validate_bundle(
             if update_counts:
                 count = len(content.encode("utf-8")) if (current_section, label) in keyword_fields else _utf16_code_unit_len(content)
                 out_lines[i] = f"{prefix}{count}/{limit}{suffix}"
+            if any(existing == label for existing, _limit, _content in sections[current_section]):
+                errors.append(f"DUPLICATE FIELD '**{label}**' in '## {current_section}'")
             sections[current_section].append((label, limit, content))
             i = k + 1
             continue
         i += 1
-
-    errors: list[str] = []
 
     def check_policy(
         section: str,
@@ -680,13 +866,18 @@ def load_and_validate_bundle(
         is_google_play: bool,
         is_keywords: bool,
     ) -> None:
-        if not value:
+        if not value.strip():
             errors.append(f"EMPTY FIELD [{section}] {label}")
             return
         count = len(value.encode("utf-8")) if is_keywords else _utf16_code_unit_len(value)
         if count > max_len:
             errors.append(
                 f"LIMIT EXCEEDED [{section}] {label}: {count}/{max_len}"
+            )
+        placeholder = UNRESOLVED_PLACEHOLDER_RE.search(value)
+        if placeholder:
+            errors.append(
+                f"UNRESOLVED PLACEHOLDER '{placeholder.group(0)}' in [{section}] {label}"
             )
         lower = value.lower()
         for term in rules.retired_terms:
@@ -699,7 +890,8 @@ def load_and_validate_bundle(
                 )
         if is_google_play:
             for term in GOOGLE_PLAY_FORBIDDEN_ASCII_TERMS:
-                if re.search(rf"\b{re.escape(term)}\b", value, re.IGNORECASE):
+                # Letters only bound a term, so "iPhoneで" and "iOS17" still match.
+                if re.search(rf"(?<![A-Za-z]){re.escape(term)}(?![A-Za-z])", value, re.IGNORECASE):
                     errors.append(f"PLAY-FORBIDDEN '{term}' in [{section}] {label}")
             for term in GOOGLE_PLAY_FORBIDDEN_CJK_TERMS:
                 if term in value:
@@ -713,35 +905,55 @@ def load_and_validate_bundle(
             if pattern.regex.search(value):
                 errors.append(f"{pattern.label} in [{section}] {label}")
 
-    def find_exact(section: str, exact_label: str) -> tuple[str, str] | None:
-        items = sections.get(section)
-        if items is None:
-            errors.append(f"MISSING SECTION '## {section}'")
-            return None
+    def section_items(spec: dict[str, Any]) -> tuple[str, list[tuple[str, int, str]] | None]:
+        """The spec's section under its canonical heading or one of its aliases."""
+        matched = [
+            name
+            for name in dict.fromkeys(
+                _normalize_section_heading(n) for n in (spec["section"], *spec["aliases"])
+            )
+            if name in sections
+        ]
+        if not matched:
+            errors.append(f"MISSING SECTION '## {spec['section']}'")
+            return spec["section"], None
+        if len(matched) > 1:
+            errors.append(
+                f"DUPLICATE SECTION for {spec['section']} via aliases: {', '.join(matched)}"
+            )
+        return matched[0], sections[matched[0]]
+
+    def find_exact(
+        section: str, items: list[tuple[str, int, str]], exact_label: str
+    ) -> tuple[str, str] | None:
         for lbl, _lim, content in items:
             if lbl == exact_label:
                 return lbl, content
         errors.append(f"MISSING FIELD '**{exact_label}**' in '## {section}'")
         return None
 
-    def find_prefix(section: str, label_prefix: str) -> tuple[str, str] | None:
-        items = sections.get(section)
-        if items is None:
-            errors.append(f"MISSING SECTION '## {section}'")
+    def find_prefix(
+        section: str, items: list[tuple[str, int, str]], label_prefix: str
+    ) -> tuple[str, str] | None:
+        matches = [(lbl, content) for lbl, _lim, content in items if lbl.startswith(label_prefix)]
+        if not matches:
+            errors.append(
+                f"MISSING FIELD starting with '**{label_prefix}' in '## {section}'"
+            )
             return None
-        for lbl, _lim, content in items:
-            if lbl.startswith(label_prefix):
-                vm = SEMVER_IN_LABEL_RE.search(lbl)
-                if vm and vm.group(1) != expected_version:
-                    errors.append(
-                        f"VERSION MISMATCH in [{section}] '**{lbl}**': "
-                        f"found {vm.group(1)}, expected {expected_version}"
-                    )
-                return lbl, content
-        errors.append(
-            f"MISSING FIELD starting with '**{label_prefix}' in '## {section}'"
-        )
-        return None
+        if len(matches) > 1:
+            names = ", ".join(f"'**{lbl}**'" for lbl, _ in matches)
+            errors.append(
+                f"DUPLICATE FIELD starting with '**{label_prefix}' in '## {section}': {names}"
+            )
+        lbl, content = matches[0]
+        vm = SEMVER_IN_LABEL_RE.search(lbl)
+        if vm and vm.group(1) != expected_version:
+            errors.append(
+                f"VERSION MISMATCH in [{section}] '**{lbl}**': "
+                f"found {vm.group(1)}, expected {expected_version}"
+            )
+        return lbl, content
 
     upload_dir = bundle_dir / "upload"
     app_store_locales: list[AppStoreLocaleBundle] = []
@@ -751,33 +963,34 @@ def load_and_validate_bundle(
         for spec in APP_STORE_LOCALE_SPECS:
             if spec["key"] not in rules.locales:
                 continue
-            sec = spec["section"]
+            sec, items = section_items(spec)
             fields: dict[str, str] = {}
-            for key, lbl in spec["labels"].items():
-                found = find_exact(sec, lbl)
-                if found is not None:
-                    actual_lbl, val = found
+            if items is not None:
+                for key, lbl in spec["labels"].items():
+                    found = find_exact(sec, items, lbl)
+                    if found is not None:
+                        actual_lbl, val = found
+                        check_policy(
+                            sec,
+                            actual_lbl,
+                            val,
+                            APP_STORE_FIELD_LIMITS[key],
+                            is_google_play=False,
+                            is_keywords=(key == "keywords"),
+                        )
+                        fields[key] = val
+                wn = find_prefix(sec, items, spec["whats_new_prefix"])
+                if wn is not None:
+                    actual_lbl, val = wn
                     check_policy(
                         sec,
                         actual_lbl,
                         val,
-                        APP_STORE_FIELD_LIMITS[key],
+                        APP_STORE_FIELD_LIMITS["whatsNew"],
                         is_google_play=False,
-                        is_keywords=(key == "keywords"),
+                        is_keywords=False,
                     )
-                    fields[key] = val
-            wn = find_prefix(sec, spec["whats_new_prefix"])
-            if wn is not None:
-                actual_lbl, val = wn
-                check_policy(
-                    sec,
-                    actual_lbl,
-                    val,
-                    APP_STORE_FIELD_LIMITS["whatsNew"],
-                    is_google_play=False,
-                    is_keywords=False,
-                )
-                fields["whatsNew"] = val
+                    fields["whatsNew"] = val
 
             shots_by_type: dict[str, list[StoreImageAsset]] = {}
             slot_folders = {
@@ -806,7 +1019,7 @@ def load_and_validate_bundle(
             if len(fields) == 6 and len(shots_by_type) == len(
                 APP_STORE_MANAGED_DISPLAY_TYPES
             ):
-                mkt, priv, sup = config.app_store_urls(rules.url_prefix(spec))
+                mkt, priv, sup = config.app_store_urls(rules.path_prefix(spec["key"]))
                 app_store_locales.append(
                     AppStoreLocaleBundle(
                         locale=spec["locale"],
@@ -827,33 +1040,34 @@ def load_and_validate_bundle(
         for spec in GOOGLE_PLAY_LOCALE_SPECS:
             if spec["key"] not in rules.locales:
                 continue
-            sec = spec["section"]
+            sec, items = section_items(spec)
             fields = {}
-            for key, lbl in spec["labels"].items():
-                found = find_exact(sec, lbl)
-                if found is not None:
-                    actual_lbl, val = found
+            if items is not None:
+                for key, lbl in spec["labels"].items():
+                    found = find_exact(sec, items, lbl)
+                    if found is not None:
+                        actual_lbl, val = found
+                        check_policy(
+                            sec,
+                            actual_lbl,
+                            val,
+                            GOOGLE_PLAY_FIELD_LIMITS[key],
+                            is_google_play=True,
+                            is_keywords=False,
+                        )
+                        fields[key] = val
+                rn = find_prefix(sec, items, spec["release_notes_prefix"])
+                if rn is not None:
+                    actual_lbl, val = rn
                     check_policy(
                         sec,
                         actual_lbl,
                         val,
-                        GOOGLE_PLAY_FIELD_LIMITS[key],
+                        GOOGLE_PLAY_FIELD_LIMITS["releaseNotes"],
                         is_google_play=True,
                         is_keywords=False,
                     )
-                    fields[key] = val
-            rn = find_prefix(sec, spec["release_notes_prefix"])
-            if rn is not None:
-                actual_lbl, val = rn
-                check_policy(
-                    sec,
-                    actual_lbl,
-                    val,
-                    GOOGLE_PLAY_FIELD_LIMITS["releaseNotes"],
-                    is_google_play=True,
-                    is_keywords=False,
-                )
-                fields["releaseNotes"] = val
+                    fields["releaseNotes"] = val
 
             phone_shots: list[StoreImageAsset] | None = None
             try:
@@ -1039,8 +1253,8 @@ def discover_google_play_credentials(
             )
         sa_path = matches[0]
 
-    doc = json.loads(sa_path.read_text(encoding="utf-8"))
-    if not isinstance(doc, dict) or doc.get("type") != "service_account":
+    doc = _load_json_object_file(sa_path)
+    if doc.get("type") != "service_account":
         raise StoreSyncError(f"File is not a service_account JSON: {sa_path}")
     client_email = doc.get("client_email")
     private_key = doc.get("private_key")
@@ -1241,6 +1455,7 @@ class AppStoreConnectSync:
         self._sleep = sleep
         self._log = log
         self._base_url = base_url.rstrip("/")
+        self._origin = _https_origin(self._base_url, context="ASC base URL")
         self._cached_jwt: str | None = None
         self._cached_jwt_iat: float = 0.0
 
@@ -1271,15 +1486,11 @@ class AppStoreConnectSync:
         payload: dict[str, Any] | None = None,
         allow_statuses: tuple[int, ...] = (),
     ) -> tuple[int, dict[str, Any] | None]:
-        if path_or_url.startswith("https://"):
-            url = path_or_url
-        else:
+        if path_or_url.startswith("/") and not path_or_url.startswith("//"):
             url = f"{self._base_url}{path_or_url}"
-        parts = urllib.parse.urlsplit(url)
-        base = urllib.parse.urlsplit(self._base_url)
-        if (parts.scheme != "https" or parts.netloc.lower() != base.netloc.lower()
-                or parts.username is not None or parts.password is not None):
-            raise StoreSyncError("Refusing authenticated request outside the ASC API origin")
+        else:
+            url = path_or_url
+        self._require_same_origin(url, context=f"ASC {method} request")
         log_path = _safe_url_for_log(url)
         body = (
             json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1313,7 +1524,7 @@ class AppStoreConnectSync:
             if 200 <= status < 300:
                 if not raw:
                     return status, None
-                return status, json.loads(raw.decode("utf-8"))
+                return status, _parse_json_object(raw, context=f"ASC {method} {log_path}")
             if status in allow_statuses:
                 return status, None
             err_text = raw.decode("utf-8", errors="replace")
@@ -1327,6 +1538,20 @@ class AppStoreConnectSync:
                 continue
             raise StoreHttpError("ASC", method, log_path, status, err_text)
         raise StoreSyncError(f"ASC request failed after retries: {last_err}")
+
+    def _require_same_origin(self, url: str, *, context: str) -> None:
+        """Refuse to send the bearer token anywhere but the API's own origin."""
+        try:
+            origin = _https_origin(url, context=context)
+        except StoreSyncError as e:
+            raise StoreSyncError(
+                f"Refusing authenticated request outside the ASC API origin: {e}"
+            ) from None
+        if origin != self._origin:
+            raise StoreSyncError(
+                f"Refusing authenticated request outside the ASC API origin for {context}: "
+                f"{_safe_url_for_log(url)}"
+            )
 
     def _get(self, path: str) -> dict[str, Any]:
         _, data = self._request("GET", path)
@@ -1346,7 +1571,7 @@ class AppStoreConnectSync:
             items.extend(page.get("data") or [])
             nxt = (page.get("links") or {}).get("next")
             if isinstance(nxt, str) and nxt:
-                _require_https_url(nxt, context=f"ASC pagination next link for {path}")
+                self._require_same_origin(nxt, context=f"ASC pagination next link for {path}")
                 next_target = nxt
             else:
                 next_target = None
@@ -1360,6 +1585,12 @@ class AppStoreConnectSync:
 
     def _patch(self, path: str, payload: dict[str, Any]) -> None:
         self._request("PATCH", path, payload=payload)
+
+    def _patch_version_attributes(self, version_id: str, attributes: dict[str, Any]) -> None:
+        self._patch(
+            f"/v1/appStoreVersions/{version_id}",
+            {"data": {"type": "appStoreVersions", "id": version_id, "attributes": attributes}},
+        )
 
     def _delete(self, path: str, *, allow_404: bool = False) -> None:
         self._request("DELETE", path, allow_statuses=(404,) if allow_404 else ())
@@ -1442,9 +1673,45 @@ class AppStoreConnectSync:
         if not self.copyright_holder:
             raise StoreSyncError(
                 "No live version to copy the copyright from; set copyrightHolder in "
-                "store/listing_rules.json"
+                "store/listing_rules.json or distributingEntity in store/metadata/common.json"
             )
         return f"{year} {self.copyright_holder}"
+
+    def _select_target_ios_version(
+        self,
+        ios_versions: list[dict[str, Any]],
+        version: str,
+        *,
+        has_live_version: bool,
+        retarget_editable_version: bool = False,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Pick the IOS version to write: ("reuse" | "retarget" | "create").
+
+        A version with the same versionString is reused. Before the first
+        release Apple keeps one editable placeholder version (often 1.0); it is
+        renamed in place ("retarget") because a second one cannot be created.
+        After a release, an editable version with another versionString is
+        renamed only with retarget_editable_version.
+        """
+        exact = self._find_version(ios_versions, version)
+        if exact is not None:
+            state = self._version_state(exact)
+            if state not in APP_STORE_EDITABLE_STATES:
+                raise StoreSyncError(f"IOS {version} is not editable (state={state})")
+            return exact, "reuse"
+        editable = [v for v in ios_versions if self._version_state(v) in APP_STORE_EDITABLE_STATES]
+        if not editable:
+            return None, "create"
+        if len(editable) == 1 and (not has_live_version or retarget_editable_version):
+            return editable[0], "retarget"
+        existing = ", ".join(
+            f"{(v.get('attributes') or {}).get('versionString')} ({self._version_state(v)})"
+            for v in editable
+        )
+        raise StoreSyncError(
+            f"An editable IOS appStoreVersion already exists ({existing}), so IOS {version} "
+            "cannot be created; pass --retarget-editable-version to update its versionString in place"
+        )
 
     def _find_app_info(
         self, app_id: str, *, allow_live_fallback: bool = False
@@ -1467,24 +1734,47 @@ class AppStoreConnectSync:
                     return info, False
         raise StoreSyncError(f"No editable appInfo found for app {app_id}")
 
-    def dry_run(self, bundle: StoreListingBundle, version: str) -> None:
+    def dry_run(
+        self,
+        bundle: StoreListingBundle,
+        version: str,
+        *,
+        retarget_editable_version: bool = False,
+    ) -> None:
         app_id = self._resolve_app_id()
         ios_versions = self._list_ios_versions(app_id)
-        existing = self._find_version(ios_versions, version)
+        has_live_version = self._has_live_ios_version(ios_versions)
         copyright_str, release_type = self._inherit_defaults(ios_versions)
+        existing, action = self._select_target_ios_version(
+            ios_versions,
+            version,
+            has_live_version=has_live_version,
+            retarget_editable_version=retarget_editable_version,
+        )
 
         if existing is None:
             self._log(
                 f"[PLAN] CREATE IOS appStoreVersion {version} on app {app_id} "
                 f"(copyright={copyright_str!r}, releaseType={release_type!r})"
             )
+        elif action == "retarget":
+            old_version = (existing.get("attributes") or {}).get("versionString")
+            kind = "editable" if has_live_version else "initial"
+            self._log(
+                f"[PLAN] UPDATE {kind} IOS appStoreVersion {old_version} -> {version} "
+                f"(id={existing['id']}, state={self._version_state(existing)}, "
+                f"copyright={copyright_str!r}, releaseType={release_type!r})"
+            )
         else:
             state = self._version_state(existing)
-            self._log(
-                f"[PLAN] REUSE IOS appStoreVersion {version} (id={existing['id']}, state={state})"
+            fill = (
+                ""
+                if (existing.get("attributes") or {}).get("copyright")
+                else f", set copyright={copyright_str!r}, releaseType={release_type!r}"
             )
-            if state not in APP_STORE_EDITABLE_STATES:
-                raise StoreSyncError(f"IOS {version} is not editable (state={state})")
+            self._log(
+                f"[PLAN] REUSE IOS appStoreVersion {version} (id={existing['id']}, state={state}{fill})"
+            )
 
         app_info, is_editable_info = self._find_app_info(
             app_id, allow_live_fallback=(existing is None)
@@ -1503,11 +1793,16 @@ class AppStoreConnectSync:
             cur = info_locs.get(loc.locale)
             verb = "PATCH" if cur else "POST"
             cur_attrs = cur["attributes"] if cur else {}
+            new_privacy = (
+                repr(loc.privacy_policy_url)
+                if loc.privacy_policy_url is not None
+                else "(unchanged; URL not set)"
+            )
             self._log(
                 f"  appInfoLocalization [{loc.locale:7}] {verb}: "
                 f"name {cur_attrs.get('name')!r} -> {loc.name!r} | "
                 f"sub {cur_attrs.get('subtitle')!r} -> {loc.subtitle!r} | "
-                f"priv {cur_attrs.get('privacyPolicyUrl')!r} -> {loc.privacy_policy_url!r}"
+                f"priv {cur_attrs.get('privacyPolicyUrl')!r} -> {new_privacy}"
             )
 
         src_ver = existing or next(
@@ -1537,9 +1832,18 @@ class AppStoreConnectSync:
                 ]
             verb = "PATCH" if cur else "POST"
             counts = ", ".join(f"{k}:{len(v)}" for k, v in loc.screenshots.items())
+            unset = [
+                name
+                for name, value in (("supportUrl", loc.support_url), ("marketingUrl", loc.marketing_url))
+                if value is None
+            ]
+            notes = [f"unset={unset}"] if unset else []
+            if not has_live_version:
+                notes.append("whatsNew=omitted (first release)")
             self._log(
                 f"  versionLocalization [{loc.locale:7}] {verb} | "
-                f"stale_sets_to_clear={stale} | shots=[{counts}]"
+                + "".join(f"{note} | " for note in notes)
+                + f"stale_sets_to_clear={stale} | shots=[{counts}]"
             )
         self._log("APP_STORE_DRY_RUN=PASS (no mutations performed)")
 
@@ -1678,12 +1982,18 @@ class AppStoreConnectSync:
         version: str,
         *,
         poll_seconds: float = 180.0,
+        retarget_editable_version: bool = False,
     ) -> None:
         app_id = self._resolve_app_id()
         ios_versions = self._list_ios_versions(app_id)
         has_live_version = self._has_live_ios_version(ios_versions)
         copyright_str, release_type = self._inherit_defaults(ios_versions)
-        target = self._find_version(ios_versions, version)
+        target, action = self._select_target_ios_version(
+            ios_versions,
+            version,
+            has_live_version=has_live_version,
+            retarget_editable_version=retarget_editable_version,
+        )
 
         if target is None:
             self._log(f"Creating IOS appStoreVersion {version} on app {app_id}...")
@@ -1708,11 +2018,28 @@ class AppStoreConnectSync:
                 f"Created IOS {version} (id={target['id']}); waiting 3s for localization clone..."
             )
             self._sleep(3.0)
+        elif action == "retarget":
+            old_version = (target.get("attributes") or {}).get("versionString")
+            self._log(
+                f"Updating editable IOS appStoreVersion {old_version} -> {version} "
+                f"(id={target['id']}, copyright={copyright_str!r}, releaseType={release_type!r})..."
+            )
+            self._patch_version_attributes(
+                str(target["id"]),
+                {"versionString": version, "copyright": copyright_str, "releaseType": release_type},
+            )
         else:
             state = self._version_state(target)
             self._log(f"Reusing IOS {version} (id={target['id']}, state={state})")
-            if state not in APP_STORE_EDITABLE_STATES:
-                raise StoreSyncError(f"IOS {version} is not editable (state={state})")
+            # Apple's first editable version starts without a copyright, which review requires.
+            if not (target.get("attributes") or {}).get("copyright"):
+                self._log(
+                    f"  PATCH IOS {version} ({target['id']}): setting "
+                    f"copyright={copyright_str!r}, releaseType={release_type!r}"
+                )
+                self._patch_version_attributes(
+                    str(target["id"]), {"copyright": copyright_str, "releaseType": release_type}
+                )
 
         version_id = str(target["id"])
 
@@ -1726,11 +2053,10 @@ class AppStoreConnectSync:
             )
         }
         for loc in bundle.app_store_locales:
-            attrs = {
-                "name": loc.name,
-                "subtitle": loc.subtitle,
-                "privacyPolicyUrl": loc.privacy_policy_url,
-            }
+            attrs = {"name": loc.name, "subtitle": loc.subtitle}
+            # A URL that is not set yet is left as it is in App Store Connect.
+            if loc.privacy_policy_url is not None:
+                attrs["privacyPolicyUrl"] = loc.privacy_policy_url
             if loc.locale in info_locs:
                 loc_id = str(info_locs[loc.locale]["id"])
                 self._patch(
@@ -1778,9 +2104,11 @@ class AppStoreConnectSync:
                 "description": loc.description,
                 "keywords": loc.keywords,
                 "promotionalText": loc.promotional_text,
-                "supportUrl": loc.support_url,
-                "marketingUrl": loc.marketing_url,
             }
+            if loc.support_url is not None:
+                attrs["supportUrl"] = loc.support_url
+            if loc.marketing_url is not None:
+                attrs["marketingUrl"] = loc.marketing_url
             # Apple only accepts whatsNew on updates to an already-published app.
             if has_live_version:
                 attrs["whatsNew"] = loc.whats_new
@@ -1875,6 +2203,8 @@ class AppStoreConnectSync:
         state = self._version_state(target)
         if state not in APP_STORE_EDITABLE_STATES:
             raise StoreSyncError(f"IOS {version} is not editable (state={state})")
+        if not v_attrs.get("copyright"):
+            raise StoreSyncError(f"IOS {version} has no copyright")
         self._log(
             f"  IOS {version} ({target['id']}): state={state}, "
             f"releaseType={v_attrs.get('releaseType')}, copyright={v_attrs.get('copyright')!r}"
@@ -1891,11 +2221,10 @@ class AppStoreConnectSync:
             attrs = info_locs.get(loc.locale)
             if attrs is None:
                 raise StoreSyncError(f"Missing appInfoLocalization for {loc.locale}")
-            for field_name, expected in (
-                ("name", loc.name),
-                ("subtitle", loc.subtitle),
-                ("privacyPolicyUrl", loc.privacy_policy_url),
-            ):
+            info_checks = [("name", loc.name), ("subtitle", loc.subtitle)]
+            if loc.privacy_policy_url is not None:
+                info_checks.append(("privacyPolicyUrl", loc.privacy_policy_url))
+            for field_name, expected in info_checks:
                 if attrs.get(field_name) != expected:
                     raise StoreSyncError(
                         f"Remote mismatch for {loc.locale}.{field_name}"
@@ -1921,9 +2250,11 @@ class AppStoreConnectSync:
                 ("description", loc.description),
                 ("keywords", loc.keywords),
                 ("promotionalText", loc.promotional_text),
-                ("supportUrl", loc.support_url),
-                ("marketingUrl", loc.marketing_url),
             ]
+            if loc.support_url is not None:
+                checks.append(("supportUrl", loc.support_url))
+            if loc.marketing_url is not None:
+                checks.append(("marketingUrl", loc.marketing_url))
             if has_live_version:
                 checks.append(("whatsNew", loc.whats_new))
             for field_name, expected in checks:
@@ -2036,6 +2367,7 @@ class GooglePlaySync:
         log: Callable[[str], None] = print,
         api_base_url: str = "https://androidpublisher.googleapis.com",
     ) -> None:
+        _require_https_url(api_base_url, context="Google Play API base URL")
         self.credentials = credentials
         self.package_name = package_name
         self._transport = transport
@@ -2087,9 +2419,17 @@ class GooglePlaySync:
                 status,
                 raw.decode("utf-8", errors="replace"),
             )
-        doc = json.loads(raw.decode("utf-8"))
+        doc = _parse_json_object(raw, context="GoogleOAuth token response")
         token = doc.get("access_token")
-        expires_in = int(doc.get("expires_in", 3600))
+        raw_expires_in = doc.get("expires_in", 3600)
+        if isinstance(raw_expires_in, bool) or not isinstance(raw_expires_in, (int, str)):
+            raise StoreSyncError(f"OAuth token response has invalid expires_in: {raw_expires_in!r}")
+        try:
+            expires_in = int(raw_expires_in)
+        except ValueError:
+            raise StoreSyncError(
+                f"OAuth token response has invalid expires_in: {raw_expires_in!r}"
+            ) from None
         if not isinstance(token, str) or not token:
             raise StoreSyncError("OAuth token response missing access_token")
         self._access_token = token
@@ -2167,7 +2507,20 @@ class GooglePlaySync:
         )
         if status in allow_statuses or not raw:
             return None
-        return json.loads(raw.decode("utf-8"))
+        return _parse_json_object(raw, context=f"GooglePlay {method} {path.split('?', 1)[0]}")
+
+    def _create_edit(self) -> str:
+        created = self._json_request(
+            "POST",
+            f"/androidpublisher/v3/applications/{self.package_name}/edits",
+            payload={},
+        )
+        edit_id = created.get("id") if created is not None else None
+        if not isinstance(edit_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", edit_id):
+            raise StoreSyncError(
+                f"GooglePlay POST /edits returned no usable edit id for {self.package_name}"
+            )
+        return edit_id
 
     def _delete_edit_best_effort(self, edit_id: str, *, unwinding: bool) -> None:
         path = f"/androidpublisher/v3/applications/{self.package_name}/edits/{edit_id}"
@@ -2214,14 +2567,9 @@ class GooglePlaySync:
         play_track: str | None = None,
         version_code: str | None = None,
         keep_edit: bool = False,
+        send_for_review: bool = True,
     ) -> None:
-        created = self._json_request(
-            "POST",
-            f"/androidpublisher/v3/applications/{self.package_name}/edits",
-            payload={},
-        )
-        assert created is not None
-        edit_id = str(created["id"])
+        edit_id = self._create_edit()
         retained = False
         unwinding = False
         try:
@@ -2273,9 +2621,17 @@ class GooglePlaySync:
                 commit_path = (
                     f"/androidpublisher/v3/applications/{self.package_name}/edits/{edit_id}:commit"
                 )
-                self._json_request("POST", commit_path + "?changesInReviewBehavior=ERROR_IF_IN_REVIEW")
-                retained = True
-                self._log(f"GOOGLE_PLAY_APPLY=PASS (edit {edit_id} committed)")
+                if send_for_review:
+                    self._json_request("POST", commit_path + "?changesInReviewBehavior=ERROR_IF_IN_REVIEW")
+                    retained = True
+                    self._log(f"GOOGLE_PLAY_APPLY=PASS (edit {edit_id} committed)")
+                else:
+                    # Play Console keeps the changes until someone sends them for review there.
+                    self._json_request("POST", commit_path + "?changesNotSentForReview=true")
+                    retained = True
+                    self._log(
+                        f"GOOGLE_PLAY_APPLY=PASS (edit {edit_id} committed, not sent for review)"
+                    )
             elif keep_edit:
                 self._log(f"GOOGLE_PLAY_APPLY=PASS (validated pending edit {edit_id}; use --play-edit-id to verify)")
                 retained = True
@@ -2295,19 +2651,21 @@ class GooglePlaySync:
         self._stage_edit(bundle, commit=False, play_track=play_track, version_code=version_code)
 
     def apply(self, bundle: StoreListingBundle, *, play_track: str | None = None,
-              version_code: str | None = None, send_for_review: bool = False) -> None:
-        self._stage_edit(bundle, commit=send_for_review, keep_edit=not send_for_review,
-                         play_track=play_track, version_code=version_code)
+              version_code: str | None = None, send_for_review: bool = False,
+              commit_without_review: bool = False) -> None:
+        """Keep a validated edit, or commit it with or without sending it for review."""
+        if send_for_review and commit_without_review:
+            raise StoreSyncError("Choose either sending the edit for review or committing it without review")
+        commit = send_for_review or commit_without_review
+        self._stage_edit(bundle, commit=commit, keep_edit=not commit,
+                         play_track=play_track, version_code=version_code,
+                         send_for_review=send_for_review)
 
     def verify(self, bundle: StoreListingBundle, *, edit_id: str | None = None,
                play_track: str | None = None, version_code: str | None = None) -> None:
         created_here = edit_id is None
-        if created_here:
-            created = self._json_request(
-                "POST", f"/androidpublisher/v3/applications/{self.package_name}/edits", payload={}
-            )
-            assert created is not None
-            edit_id = str(created["id"])
+        if edit_id is None:
+            edit_id = self._create_edit()
         unwinding = False
         try:
             if play_track:
@@ -2425,6 +2783,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--android-package", help="Override Android application ID")
     parser.add_argument("--marketing-origin", help="Override HTTPS marketing origin")
     parser.add_argument(
+        "--privacy-url",
+        help="HTTPS privacy policy URL for every App Store locale (overrides the configured one)",
+    )
+    parser.add_argument(
+        "--support-url",
+        help="HTTPS support URL for every App Store locale (overrides the configured one)",
+    )
+    parser.add_argument(
+        "--retarget-editable-version",
+        action="store_true",
+        help="Rename an existing editable IOS appStoreVersion to --version even after a release",
+    )
+    parser.add_argument(
         "--play-service-account",
         help="Explicit Google Cloud service account JSON path",
     )
@@ -2436,6 +2807,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--play-edit-id", help="Verify a pending Play edit without opening another edit")
     parser.add_argument("--play-send-for-review", action="store_true",
                         help="Commit the edit for publishing; refuses when changes are already in review")
+    parser.add_argument("--play-commit", action="store_true",
+                        help="Commit the edit with changesNotSentForReview=true; Play Console holds "
+                        "the changes until someone sends them for review there")
     parser.add_argument(
         "--update-counts",
         action="store_true",
@@ -2451,16 +2825,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--play-track and --play-version-code must be supplied together")
     if args.play_edit_id and (args.mode != "verify" or not re.fullmatch(r"[a-zA-Z0-9_-]+", args.play_edit_id)):
         parser.error("--play-edit-id requires verify mode and a valid edit ID")
+    if args.play_commit and (args.mode != "apply" or args.play_send_for_review):
+        parser.error("--play-commit requires apply mode and excludes --play-send-for-review")
     try:
         repo_root = Path(args.repo_root) if args.repo_root else default_repo_root()
+        rules = ListingRules.load(repo_root)
         config = StoreMetadataConfig.load(
             repo_root,
             store=args.store,
             ios_bundle_id=args.ios_bundle_id,
             android_package=args.android_package,
             marketing_origin=args.marketing_origin,
+            privacy_url=args.privacy_url,
+            support_url=args.support_url,
+            require_marketing_origin=rules.marketing_path_prefixes is not None,
         )
-        rules = ListingRules.load(repo_root)
         version = args.version or read_default_version(repo_root)
         bundle = load_and_validate_bundle(
             bundle_dir=Path(args.bundle_dir),
@@ -2504,12 +2883,12 @@ def main(argv: list[str] | None = None) -> int:
                 credentials=asc_creds,
                 ios_bundle_id=config.ios_bundle_id,
                 log=lambda msg: print(msg, flush=True),
-                copyright_holder=rules.copyright_holder,
+                copyright_holder=rules.copyright_holder or config.distributing_entity,
             )
             if args.mode == "dry-run":
-                asc.dry_run(bundle, version)
+                asc.dry_run(bundle, version, retarget_editable_version=args.retarget_editable_version)
             elif args.mode == "apply":
-                asc.apply(bundle, version)
+                asc.apply(bundle, version, retarget_editable_version=args.retarget_editable_version)
             elif args.mode == "verify":
                 asc.verify(bundle, version)
 
@@ -2532,6 +2911,7 @@ def main(argv: list[str] | None = None) -> int:
                     play_track=args.play_track,
                     version_code=args.play_version_code,
                     send_for_review=args.play_send_for_review,
+                    commit_without_review=args.play_commit,
                 )
             elif args.mode == "verify":
                 play.verify(bundle, edit_id=args.play_edit_id, play_track=args.play_track,

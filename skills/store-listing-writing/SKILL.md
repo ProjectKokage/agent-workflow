@@ -108,6 +108,10 @@ NEW
 | `Google Play: Chinese (Simplified, zh-CN)` | `应用名称`, `简短说明`, `完整说明`, `版本说明…` |
 | `Google Play: Chinese (Traditional, zh-TW)` | `應用程式名稱`, `簡短說明`, `完整說明`, `版本資訊…` |
 
+Prefer these headings. The check also accepts locale-code forms such as
+`App Store: Japanese (ja)` or `Google Play: English (en-US)`, and ignores
+backticks in headings.
+
 An app whose `store/listing_rules.json` lists fewer `locales` writes only
 those sections. A version in a release-notes label must match the release.
 

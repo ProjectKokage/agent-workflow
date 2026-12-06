@@ -3,8 +3,9 @@
 an overview contact sheet, and store upload ZIP bundles for any release.
 
 Inputs inside --bundle-dir:
-  - captions.json: {"slots": [...], "wordmarks": {...}, "captions": {...}}
-  - raw/{iphone,ipad,android}/{ja,en,zhs,zht}_<slot>.png
+  - captions.json: {"slots": [...], "captions": {...}, and optionally
+    "wordmarks", "feature_captions" and "feature_cards"}
+  - raw/{iphone (or iphone63),ipad,android}/{ja,en,zhs,zht}_<slot>.png
 
 Outputs inside --bundle-dir:
   - final/{iphone63,ipad,android}-{ja,en,zhs,zht}/<slot>.png
@@ -16,8 +17,9 @@ Outputs inside --bundle-dir:
 
 The app's look comes from the "compose" object in its
 store/listing_rules.json: colours, fonts, the icon, the wordmark used when
-captions.json names none, the archive prefix, and the box of the iPad capture
-the feature graphic shows. Paths there are relative to the repository root.
+captions.json names none, the archive prefix, the screenshot proportions, and
+the feature graphic and overview layouts. Paths there are relative to the
+repository root.
 """
 
 from __future__ import annotations
@@ -39,8 +41,10 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 Color = tuple[int, int, int]
+# A font file, or a font file and its face index inside a collection (.ttc).
+FontRef = str | tuple[str, int]
 
-COLOR_KEYS = ("top", "bottom", "text", "frame", "accent")
+COLOR_KEYS = ("top", "bottom", "text", "frame", "accent", "overviewBackground", "overviewLabel")
 DEFAULT_COLORS: dict[str, Color] = {
     "top": (40, 40, 44),
     "bottom": (18, 18, 20),
@@ -54,7 +58,10 @@ DEVICE_CONFIG: dict[str, tuple[tuple[int, int], str, str]] = {
     "ipad": ((2064, 2752), "ipad", "App Store/iPad 13 inch"),
     "android": ((1080, 1920), "android", "Google Play/Phone"),
 }
+# Raw capture folders that may stand in for raw/<device>/ when it is absent.
+RAW_DEVICE_ALIASES = {"iphone": ("iphone63",)}
 
+LOCALE_KEYS = ("ja", "en", "zhs", "zht")
 LOCALE_FOLDER_NAMES = {
     "ja": "Japanese",
     "en": "English",
@@ -66,23 +73,134 @@ LOCALE_FOLDER_NAMES = {
 FEATURE_SCENE_BOX = (120, 420, 1300, 1440)
 FEATURE_SIZE = (1024, 500)
 FONT_KEYS = ("ja", "en", "zhs", "zht", "fallback", "wordmark")
+FEATURE_GRAPHIC_LAYOUTS = ("scene", "cards")
+OVERVIEW_LAYOUTS = ("grid", "rows")
+SLOT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+CAPTIONS_KEYS = {"slots", "captions", "wordmarks", "feature_captions", "feature_cards", "slug"}
+
+# Fonts tried after the app's own fonts, mainly for Linux machines.
+LINUX_FONTS: dict[str, tuple[tuple[str, tuple[int, ...]], ...]] = {
+    "latin": (
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", (0,)),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", (0,)),
+        ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", (0,)),
+    ),
+    "cjk": (
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", ()),
+        ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", ()),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", ()),
+    ),
+}
+# Noto Sans CJK collection faces: 0 JP, 2 SC, 3 TC.
+NOTO_CJK_FACE = {"ja": 0, "zhs": 2, "zht": 3}
+LAST_RESORT_FONTS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+
+
+@dataclass(frozen=True)
+class ScreenshotLayout:
+    """Proportions of a framed screenshot, as fractions of the canvas.
+
+    caption_size and corner_radius hold (phone, tablet) values; corner_radius
+    is a fraction of the capture's width and line_spacing of the caption size.
+    """
+
+    caption_size: tuple[float, float] = (0.068, 0.052)
+    caption_width: float = 0.9
+    caption_top: float = 0.05
+    line_spacing: float = 0.32
+    shot_gap: float = 0.035
+    bottom_margin: float = 0.0
+    shot_width: float = 0.82
+    corner_radius: tuple[float, float] = (0.075, 0.038)
+    border: float = 0.006
+    shadow_alpha: int = 140
+    center_shot: bool = False
+
+    @classmethod
+    def from_json(cls, data: Any, fail: Any) -> ScreenshotLayout:
+        fractions = {
+            "captionWidth": "caption_width",
+            "captionTop": "caption_top",
+            "lineSpacing": "line_spacing",
+            "shotGap": "shot_gap",
+            "bottomMargin": "bottom_margin",
+            "shotWidth": "shot_width",
+            "border": "border",
+        }
+        pairs = {"captionSize": "caption_size", "cornerRadius": "corner_radius"}
+        if not isinstance(data, dict):
+            raise fail("screenshot must be an object")
+        unknown = sorted(set(data) - set(fractions) - set(pairs) - {"shadowAlpha", "centerShot"})
+        if unknown:
+            raise fail(f"unknown screenshot keys {unknown}")
+
+        def fraction(key: str, value: Any) -> float:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise fail(f"screenshot.{key} must be a number from 0 to 1")
+            return value
+
+        values: dict[str, Any] = {}
+        for key, attr in fractions.items():
+            if key in data:
+                values[attr] = fraction(key, data[key])
+        for key, attr in pairs.items():
+            if key in data:
+                pair = data[key]
+                if not isinstance(pair, dict) or set(pair) != {"phone", "tablet"}:
+                    raise fail(f"screenshot.{key} takes 'phone' and 'tablet'")
+                values[attr] = (fraction(key, pair["phone"]), fraction(key, pair["tablet"]))
+        if "shadowAlpha" in data:
+            alpha = data["shadowAlpha"]
+            if isinstance(alpha, bool) or not isinstance(alpha, int) or not 0 <= alpha <= 255:
+                raise fail("screenshot.shadowAlpha must be an integer from 0 to 255")
+            values["shadow_alpha"] = alpha
+        if "centerShot" in data:
+            if not isinstance(data["centerShot"], bool):
+                raise fail("screenshot.centerShot must be true or false")
+            values["center_shot"] = data["centerShot"]
+        layout = cls(**values)
+        if not (layout.caption_size[0] > 0 and layout.caption_size[1] > 0
+                and layout.caption_width > 0 and layout.shot_width > 0):
+            raise fail("screenshot captionSize, captionWidth and shotWidth must be above 0")
+        return layout
+
+
+def _parse_font_ref(value: Any) -> FontRef | None:
+    if isinstance(value, str) and value:
+        return value
+    if (isinstance(value, dict) and set(value) <= {"path", "index"}
+            and isinstance(value.get("path"), str) and value["path"]
+            and not isinstance(value.get("index", 0), bool)
+            and isinstance(value.get("index", 0), int) and value.get("index", 0) >= 0):
+        return (value["path"], value.get("index", 0))
+    return None
 
 
 @dataclass(frozen=True)
 class ComposeStyle:
     colors: dict[str, Color] = field(default_factory=lambda: dict(DEFAULT_COLORS))
-    fonts: dict[str, str] = field(default_factory=dict)
+    fonts: dict[str, FontRef] = field(default_factory=dict)
+    preferred_fonts: dict[str, FontRef] = field(default_factory=dict)
     icon: str | None = None
     archive_prefix: str = "store"
     default_wordmark: str = ""
     feature_scene_box: tuple[int, int, int, int] = FEATURE_SCENE_BOX
+    screenshot: ScreenshotLayout = ScreenshotLayout()
+    feature_graphic_layout: str = "scene"
+    overview_layout: str = "grid"
 
     @classmethod
     def load(cls, repo_root: Path) -> ComposeStyle:
         path = repo_root / "store" / "listing_rules.json"
         if not path.is_file():
             return cls()
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError(f"Malformed JSON in {path}: {e}") from None
         if not isinstance(data, dict):
             raise ValueError(f"Invalid {path}: expected a JSON object")
         return cls.from_json(data.get("compose", {}), source=str(path))
@@ -94,8 +212,9 @@ class ComposeStyle:
 
         if not isinstance(data, dict):
             raise fail("expected a JSON object")
-        unknown = sorted(set(data) - {"colors", "fonts", "icon", "archivePrefix",
-                                      "defaultWordmark", "featureSceneBox"})
+        unknown = sorted(set(data) - {"colors", "fonts", "preferredFonts", "icon", "archivePrefix",
+                                      "defaultWordmark", "featureSceneBox", "screenshot",
+                                      "featureGraphicLayout", "overviewLayout"})
         if unknown:
             raise fail(f"unknown keys {unknown}")
         colors = dict(DEFAULT_COLORS)
@@ -103,10 +222,18 @@ class ComposeStyle:
             if key not in COLOR_KEYS or not (isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value)):
                 raise fail(f"colors take {list(COLOR_KEYS)} as #rrggbb")
             colors[key] = tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))  # type: ignore[assignment]
-        fonts = data.get("fonts") or {}
-        if not isinstance(fonts, dict) or not all(
-                k in FONT_KEYS and isinstance(v, str) and v for k, v in fonts.items()):
-            raise fail(f"fonts map {list(FONT_KEYS)} to paths")
+
+        def font_map(key: str, allowed: tuple[str, ...]) -> dict[str, FontRef]:
+            raw = data.get(key) or {}
+            if not isinstance(raw, dict) or not all(k in allowed for k in raw):
+                raise fail(f"{key} map {list(allowed)} to fonts")
+            parsed = {k: _parse_font_ref(v) for k, v in raw.items()}
+            if not all(parsed.values()):
+                raise fail(f"{key} values are paths or {{\"path\": ..., \"index\": N}}")
+            return parsed  # type: ignore[return-value]
+
+        fonts = font_map("fonts", FONT_KEYS)
+        preferred_fonts = font_map("preferredFonts", LOCALE_KEYS)
         icon = data.get("icon")
         if icon is not None and (not isinstance(icon, str) or not icon):
             raise fail("icon must be a path")
@@ -121,8 +248,18 @@ class ComposeStyle:
                 or not all(isinstance(v, int) and v >= 0 for v in box)
                 or box[0] >= box[2] or box[1] >= box[3] or box[2] > 2064 or box[3] > 2752):
             raise fail("featureSceneBox is [left, top, right, bottom] inside 2064x2752")
-        return cls(colors=colors, fonts=dict(fonts), icon=icon, archive_prefix=prefix,
-                   default_wordmark=wordmark, feature_scene_box=tuple(box))  # type: ignore[arg-type]
+        screenshot = ScreenshotLayout.from_json(data.get("screenshot", {}), fail)
+        feature_layout = data.get("featureGraphicLayout", "scene")
+        if feature_layout not in FEATURE_GRAPHIC_LAYOUTS:
+            raise fail(f"featureGraphicLayout is one of {list(FEATURE_GRAPHIC_LAYOUTS)}")
+        overview_layout = data.get("overviewLayout", "grid")
+        if overview_layout not in OVERVIEW_LAYOUTS:
+            raise fail(f"overviewLayout is one of {list(OVERVIEW_LAYOUTS)}")
+        return cls(colors=colors, fonts=fonts, preferred_fonts=preferred_fonts, icon=icon,
+                   archive_prefix=prefix, default_wordmark=wordmark,
+                   feature_scene_box=tuple(box),  # type: ignore[arg-type]
+                   screenshot=screenshot, feature_graphic_layout=feature_layout,
+                   overview_layout=overview_layout)
 
 
 def default_repo_root() -> Path:
@@ -139,23 +276,84 @@ def _find_pingfang_ttc() -> str | None:
     return matches[-1] if matches else None
 
 
-def _app_font(style: ComposeStyle, key: str, repo_root: Path) -> str | None:
-    rel = style.fonts.get(key)
-    if rel and (repo_root / rel).is_file():
-        return str(repo_root / rel)
+def _try_truetype(path: str, index: int = 0) -> tuple[str, int] | None:
+    if not Path(path).is_file():
+        return None
+    try:
+        ImageFont.truetype(path, 24, index=index)
+        return path, index
+    except OSError:
+        return None
+
+
+def _validate_env_font(env_font: str, env_index: str | None, var_name: str) -> tuple[str, int]:
+    """A font named in the environment must load, or composing stops."""
+    try:
+        index = int(env_index or "0")
+    except ValueError:
+        raise ValueError(f"Invalid font index for {var_name}: {env_index!r}") from None
+    if index < 0:
+        raise ValueError(f"Negative font index for {var_name}: {index}")
+    found = _try_truetype(env_font, index)
+    if found is None:
+        raise FileNotFoundError(f"Configured {var_name} cannot be loaded: {env_font!r} (index={index})")
+    return found
+
+
+def _font_file(ref: FontRef | None, repo_root: Path) -> tuple[str, int] | None:
+    """A configured font (relative to the repository root) that exists on this machine."""
+    if ref is None:
+        return None
+    rel, index = (ref, 0) if isinstance(ref, str) else ref
+    if (repo_root / rel).is_file():
+        return str(repo_root / rel), index
     return None
 
 
-def resolve_caption_font(locale: str, repo_root: Path, style: ComposeStyle = ComposeStyle()) -> tuple[str, int]:
-    """Environment override, then the system font, then the app's fonts."""
-    env_font = os.environ.get(f"CAPTION_FONT_{locale.upper()}") or os.environ.get(
-        "CAPTION_FONT"
-    )
+def _load_font(font_path: str | None, size: int, index: int = 0) -> ImageFont.FreeTypeFont:
+    """The font at size px; None is Pillow's built-in font (--allow-fallback-font)."""
+    if font_path is None:
+        return ImageFont.load_default(size=size)  # type: ignore[return-value]
+    return ImageFont.truetype(font_path, size, index=index)
+
+
+def _linux_font(locale: str) -> tuple[str, int] | None:
+    if locale == "en":
+        candidates = LINUX_FONTS["latin"]
+    else:
+        face = NOTO_CJK_FACE[locale]
+        candidates = tuple((path, tuple(dict.fromkeys((face, 0)))) for path, _ in LINUX_FONTS["cjk"])
+    for path, indexes in candidates:
+        for index in indexes:
+            found = _try_truetype(path, index)
+            if found:
+                return found
+    return None
+
+
+def resolve_caption_font(
+    locale: str,
+    repo_root: Path,
+    style: ComposeStyle = ComposeStyle(),
+    *,
+    allow_fallback_font: bool = False,
+) -> tuple[str | None, int]:
+    """Environment override, the app's preferred font, the system font, then the app's fonts.
+
+    With allow_fallback_font a missing font falls back to DejaVu Sans or
+    Pillow's built-in font (returned as None) instead of stopping.
+    """
+    env_var = f"CAPTION_FONT_{locale.upper()}" if os.environ.get(f"CAPTION_FONT_{locale.upper()}") else "CAPTION_FONT"
+    env_font = os.environ.get(env_var)
     env_index = os.environ.get(
         f"CAPTION_FONT_INDEX_{locale.upper()}"
     ) or os.environ.get("CAPTION_FONT_INDEX")
     if env_font:
-        return env_font, int(env_index or "0")
+        return _validate_env_font(env_font, env_index, env_var)
+
+    preferred = _font_file(style.preferred_fonts.get(locale), repo_root)
+    if preferred:
+        return preferred
 
     if locale in ("zhs", "zht"):
         pingfang = _find_pingfang_ttc()
@@ -166,34 +364,49 @@ def resolve_caption_font(locale: str, repo_root: Path, style: ComposeStyle = Com
                 return pingfang, idx
             except OSError:
                 pass
-        app_font = _app_font(style, locale, repo_root)
+        app_font = _font_file(style.fonts.get(locale), repo_root)
         if app_font:
-            return app_font, 0
+            return app_font
 
     hiragino = Path("/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc")
     if hiragino.is_file():
         return str(hiragino), 0
 
     for key in (locale, "fallback"):
-        app_font = _app_font(style, key, repo_root)
+        app_font = _font_file(style.fonts.get(key), repo_root)
         if app_font:
-            return app_font, 0
+            return app_font
+
+    system_font = _linux_font(locale)
+    if system_font:
+        return system_font
+
+    if allow_fallback_font:
+        for candidate in LAST_RESORT_FONTS:
+            found = _try_truetype(candidate)
+            if found:
+                return found
+        return None, 0
 
     raise FileNotFoundError(
-        f"No suitable caption font found for locale '{locale}'; set CAPTION_FONT_{locale.upper()} "
-        "or compose.fonts in store/listing_rules.json."
+        f"No suitable caption font found for locale '{locale}'; set CAPTION_FONT_{locale.upper()}, "
+        "compose.fonts in store/listing_rules.json, or pass --allow-fallback-font."
     )
 
 
-def resolve_wordmark_font(repo_root: Path, style: ComposeStyle = ComposeStyle()) -> str:
+def resolve_wordmark_font(
+    repo_root: Path,
+    style: ComposeStyle = ComposeStyle(),
+    *,
+    allow_fallback_font: bool = False,
+) -> tuple[str | None, int]:
     env_font = os.environ.get("WORDMARK_FONT")
     if env_font:
-        return env_font
-    app_font = _app_font(style, "wordmark", repo_root)
+        return _validate_env_font(env_font, os.environ.get("WORDMARK_FONT_INDEX"), "WORDMARK_FONT")
+    app_font = _font_file(style.fonts.get("wordmark"), repo_root)
     if app_font:
         return app_font
-    path, _ = resolve_caption_font("ja", repo_root, style)
-    return path
+    return resolve_caption_font("ja", repo_root, style, allow_fallback_font=allow_fallback_font)
 
 
 def _vertical_gradient(w: int, h: int, top: Color, bottom: Color) -> Image.Image:
@@ -234,29 +447,31 @@ def compose_screenshot(
     out_path: Path,
     canvas_size: tuple[int, int],
     lines: list[str],
-    font_path: str,
+    font_path: str | None,
     font_index: int = 0,
     clean_ipad_handle: bool = False,
     style: ComposeStyle = ComposeStyle(),
 ) -> None:
     w, h = canvas_size
     colors = style.colors
+    layout = style.screenshot
     canvas = _vertical_gradient(w, h, colors["top"], colors["bottom"]).convert("RGBA")
     draw = ImageDraw.Draw(canvas)
 
     is_phone = w < h * 0.6
-    font_px = round(w * (0.068 if is_phone else 0.052))
-    font = ImageFont.truetype(font_path, font_px, index=font_index)
+    device = 0 if is_phone else 1
+    font_px = round(w * layout.caption_size[device])
+    font = _load_font(font_path, font_px, index=font_index)
     while (
         font_px > 12
         and lines
-        and max(draw.textlength(line, font=font) for line in lines) > w * 0.9
+        and max(draw.textlength(line, font=font) for line in lines) > w * layout.caption_width
     ):
         font_px -= 2
-        font = ImageFont.truetype(font_path, font_px, index=font_index)
+        font = _load_font(font_path, font_px, index=font_index)
 
-    line_gap = round(font_px * 0.32)
-    y = round(h * 0.05)
+    line_gap = round(font_px * layout.line_spacing)
+    y = round(h * layout.caption_top)
     for line in lines:
         box = draw.textbbox((0, 0), line, font=font)
         draw.text(
@@ -273,27 +488,28 @@ def compose_screenshot(
     if clean_ipad_handle:
         raw = _clean_ipad_resize_handle(raw)
 
-    margin_top = caption_bottom + round(h * 0.035)
-    avail_h = max(1, h - margin_top)
-    scale = min(w * 0.82 / raw.width, avail_h / raw.height)
+    margin_top = caption_bottom + round(h * layout.shot_gap)
+    avail_h = max(1, h - margin_top - round(h * layout.bottom_margin))
+    scale = min(w * layout.shot_width / raw.width, avail_h / raw.height)
     shot = raw.resize(
         (max(1, round(raw.width * scale)), max(1, round(raw.height * scale))),
         Image.LANCZOS,
     )
-    radius = round(shot.width * (0.075 if is_phone else 0.038))
-    border = max(4, round(w * 0.006))
+    radius = round(shot.width * layout.corner_radius[device])
+    border = max(4, round(w * layout.border))
     x = (w - shot.width) // 2
+    top = margin_top + ((avail_h - shot.height) // 2 if layout.center_shot else 0)
 
     shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     ImageDraw.Draw(shadow).rounded_rectangle(
         (
             x - border,
-            margin_top - border,
+            top - border,
             x + shot.width + border,
-            margin_top + shot.height + border,
+            top + shot.height + border,
         ),
         radius + border,
-        fill=(0, 0, 0, 140),
+        fill=(0, 0, 0, layout.shadow_alpha),
     )
     canvas = Image.alpha_composite(
         canvas, shadow.filter(ImageFilter.GaussianBlur(w * 0.02))
@@ -302,14 +518,14 @@ def compose_screenshot(
     draw.rounded_rectangle(
         (
             x - border,
-            margin_top - border,
+            top - border,
             x + shot.width + border,
-            margin_top + shot.height + border,
+            top + shot.height + border,
         ),
         radius + border,
         fill=colors["frame"],
     )
-    canvas.alpha_composite(_rounded_rgba(shot, radius), (x, margin_top))
+    canvas.alpha_composite(_rounded_rgba(shot, radius), (x, top))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, optimize=True)
 
@@ -321,11 +537,13 @@ def compose_feature_graphic(
     out_path: Path,
     wordmark: str,
     lines: list[str],
-    caption_font_path: str,
+    caption_font_path: str | None,
     caption_font_index: int,
-    wordmark_font_path: str,
+    wordmark_font_path: str | None,
+    wordmark_font_index: int = 0,
     style: ComposeStyle = ComposeStyle(),
 ) -> None:
+    """The "scene" layout: icon, wordmark and caption beside a crop of an iPad capture."""
     ss = 2
     w, h = FEATURE_SIZE[0] * ss, FEATURE_SIZE[1] * ss
     colors = style.colors
@@ -365,20 +583,16 @@ def compose_feature_graphic(
 
     icon_px = round(h * 0.2)
     name_px = round(h * 0.18)
-    name_font = ImageFont.truetype(wordmark_font_path, name_px)
+    name_font = _load_font(wordmark_font_path, name_px, index=wordmark_font_index)
     cap_px = round(h * 0.084)
-    cap_font = ImageFont.truetype(
-        caption_font_path, cap_px, index=caption_font_index
-    )
+    cap_font = _load_font(caption_font_path, cap_px, index=caption_font_index)
     while (
         cap_px > 12
         and lines
         and max(draw.textlength(s, font=cap_font) for s in lines) > text_w
     ):
         cap_px -= 2
-        cap_font = ImageFont.truetype(
-            caption_font_path, cap_px, index=caption_font_index
-        )
+        cap_font = _load_font(caption_font_path, cap_px, index=caption_font_index)
     cap_gap = round(cap_px * 0.42)
 
     name_box = draw.textbbox((0, 0), wordmark, font=name_font, stroke_width=ss)
@@ -416,7 +630,141 @@ def compose_feature_graphic(
     canvas.resize(FEATURE_SIZE, Image.LANCZOS).save(out_path, optimize=True)
 
 
+def _rounded_card(shot: Image.Image, radius: int, border: int, border_color: Color) -> Image.Image:
+    cw, ch = shot.width + 2 * border, shot.height + 2 * border
+    card = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(card).rounded_rectangle(
+        (0, 0, cw - 1, ch - 1), radius + border, fill=border_color
+    )
+    card.alpha_composite(_rounded_rgba(shot, radius), (border, border))
+    return card
+
+
+def _place_tilted(
+    canvas: Image.Image, card: Image.Image, center: tuple[int, int], angle: float
+) -> Image.Image:
+    shadow_pad = 60
+    padded = Image.new(
+        "RGBA",
+        (card.width + 2 * shadow_pad, card.height + 2 * shadow_pad),
+        (0, 0, 0, 0),
+    )
+    shadow = Image.new("RGBA", padded.size, (0, 0, 0, 0))
+    black = Image.new("RGBA", card.size, (0, 0, 0, 145))
+    black.putalpha(card.getchannel("A").point(lambda a: round(a * 0.58)))
+    shadow.alpha_composite(black, (shadow_pad, shadow_pad + 14))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(24))
+    padded = Image.alpha_composite(shadow, padded)
+    padded.alpha_composite(card, (shadow_pad, shadow_pad))
+    rotated = padded.rotate(angle, resample=Image.BICUBIC, expand=True)
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    layer.alpha_composite(rotated, (center[0] - rotated.width // 2, center[1] - rotated.height // 2))
+    return Image.alpha_composite(canvas, layer)
+
+
+def compose_card_feature_graphic(
+    *,
+    card_paths: list[Path],
+    icon_path: Path,
+    out_path: Path,
+    wordmark: str,
+    lines: list[str],
+    caption_font_path: str | None,
+    caption_font_index: int,
+    wordmark_font_path: str | None,
+    wordmark_font_index: int = 0,
+    style: ComposeStyle = ComposeStyle(),
+) -> None:
+    """The "cards" layout: icon, wordmark and caption beside one or two tilted phone captures."""
+    ss = 2
+    w, h = FEATURE_SIZE[0] * ss, FEATURE_SIZE[1] * ss
+    colors = style.colors
+    canvas = _vertical_gradient(w, h, colors["top"], colors["bottom"]).convert("RGBA")
+
+    # The first card sits behind the second.
+    placements: list[tuple[Path, int, tuple[int, int], float]] = []
+    if len(card_paths) >= 2:
+        placements = [
+            (card_paths[0], round(w * 0.235), (round(w * 0.83), round(h * 0.56)), -7.5),
+            (card_paths[1], round(w * 0.255), (round(w * 0.69), round(h * 0.54)), 4.0),
+        ]
+    elif len(card_paths) == 1:
+        placements = [
+            (card_paths[0], round(w * 0.255), (round(w * 0.75), round(h * 0.54)), 3.0),
+        ]
+    for path, target_w, center, angle in placements:
+        with Image.open(path) as opened_card:
+            src = opened_card.convert("RGB")
+        scale = target_w / max(1, src.width)
+        resized = src.resize((target_w, max(1, round(src.height * scale))), Image.LANCZOS)
+        card = _rounded_card(resized, radius=round(target_w * 0.068), border=6,
+                             border_color=colors["accent"])
+        canvas = _place_tilted(canvas, card, center, angle)
+
+    draw = ImageDraw.Draw(canvas)
+    left = round(w * 0.062)
+    text_max_w = round(w * 0.49)
+
+    icon_px = round(h * 0.21)
+    name_px = round(h * 0.165)
+    name_font = _load_font(wordmark_font_path, name_px, index=wordmark_font_index)
+    cap_px = round(h * 0.076)
+    cap_font = _load_font(caption_font_path, cap_px, index=caption_font_index)
+    while (
+        cap_px > 16
+        and lines
+        and max(draw.textlength(s, font=cap_font) for s in lines) > text_max_w
+    ):
+        cap_px -= 2
+        cap_font = _load_font(caption_font_path, cap_px, index=caption_font_index)
+    cap_gap = round(cap_px * 0.38)
+
+    name_box = draw.textbbox((0, 0), wordmark, font=name_font)
+    name_h = name_box[3] - name_box[1]
+    row_h = max(icon_px, name_h)
+    gap = round(h * 0.072)
+    cap_h = len(lines) * cap_px + max(0, len(lines) - 1) * cap_gap
+    y = (h - (row_h + gap + cap_h)) // 2
+
+    with Image.open(icon_path) as opened_icon:
+        icon = opened_icon.convert("RGB").resize((icon_px, icon_px), Image.LANCZOS)
+    icon_radius = round(icon_px * 0.22)
+    imask = Image.new("L", (icon_px, icon_px), 0)
+    ImageDraw.Draw(imask).rounded_rectangle(
+        (0, 0, icon_px - 1, icon_px - 1), icon_radius, fill=255
+    )
+    icon_top = y + (row_h - icon_px) // 2
+    outline = 3
+    ImageDraw.Draw(canvas).rounded_rectangle(
+        (left - outline, icon_top - outline, left + icon_px + outline - 1, icon_top + icon_px + outline - 1),
+        icon_radius + outline,
+        outline=(*colors["accent"], 130),
+        width=outline,
+    )
+    canvas.paste(icon, (left, icon_top), imask)
+
+    draw.text(
+        (
+            left + icon_px + round(h * 0.042) - name_box[0],
+            y + (row_h - name_h) // 2 - name_box[1],
+        ),
+        wordmark,
+        font=name_font,
+        fill=colors["text"],
+    )
+
+    y += row_h + gap
+    for line in lines:
+        box = draw.textbbox((0, 0), line, font=cap_font)
+        draw.text((left - box[0], y - box[1]), line, font=cap_font, fill=colors["accent"])
+        y += (box[3] - box[1]) + cap_gap
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").resize(FEATURE_SIZE, Image.LANCZOS).save(out_path, optimize=True)
+
+
 def _write_overview_contact_sheet(images: list[Path], out_path: Path, background: Color) -> None:
+    """The "grid" overview: the English iPhone screenshots, five to a row."""
     if not images:
         return
     cols = min(5, len(images))
@@ -434,6 +782,42 @@ def _write_overview_contact_sheet(images: list[Path], out_path: Path, background
     sheet.save(out_path, optimize=True)
 
 
+def _write_overview_rows(
+    rows: list[tuple[str, list[Path]]], out_path: Path, background: Color, label_color: Color
+) -> None:
+    """The "rows" overview: one labelled row per device and locale."""
+    if not rows:
+        return
+    thumb_h = 260
+    pad = 14
+    label_w = 136
+    row_widths: list[int] = []
+    thumbs_by_row: list[tuple[str, list[Image.Image]]] = []
+    for label, files in rows:
+        row_images: list[Image.Image] = []
+        width = label_w
+        for f in files:
+            with Image.open(f) as opened:
+                im = opened.convert("RGB")
+                thumb_w = max(1, round(im.width * (thumb_h / max(1, im.height))))
+                row_images.append(im.resize((thumb_w, thumb_h), Image.LANCZOS))
+                width += thumb_w + pad
+        thumbs_by_row.append((label, row_images))
+        row_widths.append(width)
+
+    sheet = Image.new("RGB", (max(row_widths) + pad, len(thumbs_by_row) * (thumb_h + pad) + pad), background)
+    draw = ImageDraw.Draw(sheet)
+    y = pad
+    for label, images in thumbs_by_row:
+        draw.text((12, y + thumb_h // 2 - 8), label, fill=label_color)
+        x = label_w
+        for thumb in images:
+            sheet.paste(thumb, (x, y))
+            x += thumb.width + pad
+        y += thumb_h + pad
+    sheet.save(out_path, optimize=True)
+
+
 def _zip_folders(upload_dir: Path, rel_folders: list[str], zip_path: Path) -> int:
     count = 0
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -448,6 +832,113 @@ def _zip_folders(upload_dir: Path, rel_folders: list[str], zip_path: Path) -> in
     return count
 
 
+def _resolve_raw_device_dir(bundle_dir: Path, dev: str) -> Path:
+    """raw/<device>/, or an alias such as raw/iphone63/ when only that exists."""
+    direct = bundle_dir / "raw" / dev
+    if direct.is_dir():
+        return direct
+    for alias in RAW_DEVICE_ALIASES.get(dev, ()):
+        if (bundle_dir / "raw" / alias).is_dir():
+            return bundle_dir / "raw" / alias
+    return direct
+
+
+def _caption_lines(value: Any, *, context: str) -> list[str]:
+    if (not isinstance(value, list) or not value
+            or not all(isinstance(line, str) and line.strip() for line in value)):
+        raise ValueError(f"Expected a non-empty list of non-empty strings for {context}")
+    return value
+
+
+@dataclass(frozen=True)
+class CaptionsSpec:
+    slots: list[str]
+    locales: list[str]
+    captions: dict[str, dict[str, list[str]]]
+    wordmarks: dict[str, str]
+    feature_captions: dict[str, list[str]]
+    feature_cards: list[str]
+
+
+def load_captions(captions_path: Path, style: ComposeStyle = ComposeStyle()) -> CaptionsSpec:
+    """Read captions.json and refuse anything outside its schema."""
+    if not captions_path.is_file():
+        raise FileNotFoundError(f"Missing captions file: {captions_path}")
+    try:
+        spec = json.loads(captions_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"Malformed JSON in {captions_path}: {e}") from None
+    if not isinstance(spec, dict):
+        raise ValueError(f"Expected a JSON object in {captions_path}")
+    unknown = sorted(set(spec) - CAPTIONS_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown keys {unknown} in {captions_path}; expected {sorted(CAPTIONS_KEYS)}")
+
+    slots = spec.get("slots")
+    if (not isinstance(slots, list) or not slots
+            or any(not isinstance(slot, str) or not SLOT_RE.fullmatch(slot) for slot in slots)
+            or len({slot.casefold() for slot in slots}) != len(slots)):
+        raise ValueError("Expected unique filename stems in captions.json slots")
+
+    # An older form of compose.archivePrefix; it may stay only while the two agree.
+    if "slug" in spec and spec["slug"] != style.archive_prefix:
+        raise ValueError(
+            f"captions.json slug {spec['slug']!r} differs from compose.archivePrefix "
+            f"{style.archive_prefix!r} in store/listing_rules.json; remove slug"
+        )
+
+    raw_captions = spec.get("captions")
+    if not isinstance(raw_captions, dict) or not set(raw_captions) <= set(LOCALE_KEYS):
+        raise ValueError(f"captions in {captions_path} maps locales {list(LOCALE_KEYS)} to slots")
+    locales = [loc for loc in LOCALE_KEYS if loc in raw_captions]
+    if not locales:
+        raise ValueError(f"captions.json has no supported locales: {captions_path}")
+    captions: dict[str, dict[str, list[str]]] = {}
+    for loc in locales:
+        loc_map = raw_captions[loc]
+        if not isinstance(loc_map, dict):
+            raise ValueError(f"Invalid captions map for locale={loc}")
+        captions[loc] = {}
+        for slot in slots:
+            if slot not in loc_map:
+                raise ValueError(f"Missing caption lines for locale={loc}, slot={slot}")
+            captions[loc][slot] = _caption_lines(loc_map[slot], context=f"captions[{loc}][{slot}]")
+
+    def locale_map(key: str) -> dict[str, Any]:
+        value = spec.get(key, {})
+        if not isinstance(value, dict) or not set(value) <= set(LOCALE_KEYS):
+            raise ValueError(f"{key} in {captions_path} maps locales {list(LOCALE_KEYS)}")
+        return value
+
+    wordmarks = locale_map("wordmarks")
+    if not all(isinstance(v, str) and v.strip() for v in wordmarks.values()):
+        raise ValueError(f"wordmarks in {captions_path} must be non-empty strings")
+    feature_captions = {
+        loc: _caption_lines(lines, context=f"feature_captions[{loc}]")
+        for loc, lines in locale_map("feature_captions").items()
+    }
+
+    if "feature_cards" in spec:
+        cards = spec["feature_cards"]
+        if (not isinstance(cards, list) or not 1 <= len(cards) <= 2
+                or not all(isinstance(card, str) and card in slots for card in cards)):
+            raise ValueError(f"feature_cards in {captions_path} lists one or two slots")
+        feature_cards = list(cards)
+    elif len(slots) >= 2:
+        feature_cards = [slots[1], slots[min(4, len(slots) - 1)]]
+    else:
+        feature_cards = [slots[0]]
+
+    return CaptionsSpec(
+        slots=list(slots),
+        locales=locales,
+        captions=captions,
+        wordmarks=dict(wordmarks),
+        feature_captions=feature_captions,
+        feature_cards=feature_cards,
+    )
+
+
 def build_bundle(
     *,
     bundle_dir: Path,
@@ -456,43 +947,38 @@ def build_bundle(
     repo_root: Path,
     allow_partial: bool = False,
     style: ComposeStyle = ComposeStyle(),
+    allow_fallback_font: bool = False,
 ) -> dict[str, Any]:
-    if not captions_path.is_file():
-        raise FileNotFoundError(f"Missing captions file: {captions_path}")
-    spec = json.loads(captions_path.read_text(encoding="utf-8"))
-    slots = spec.get("slots")
-    if (not isinstance(slots, list) or not slots
-            or any(not isinstance(slot, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slot)
-                   for slot in slots)
-            or len({slot.casefold() for slot in slots}) != len(slots)):
-        raise ValueError("Expected unique filename stems in captions.json slots")
-    wordmarks: dict[str, str] = dict(spec.get("wordmarks") or {})
-    captions: dict[str, dict[str, list[str]]] = spec.get("captions") or {}
-    locales = [loc for loc in ("ja", "en", "zhs", "zht") if loc in captions]
-    if not locales:
-        raise ValueError(f"captions.json has no supported locales: {captions_path}")
+    spec = load_captions(captions_path, style)
+    slots, locales, captions, wordmarks = spec.slots, spec.locales, spec.captions, spec.wordmarks
 
     # Validate caption keys and inputs before deleting existing outputs.
     missing: list[str] = []
-    for loc in locales:
-        for slot in slots:
-            if slot not in captions[loc] or not captions[loc][slot]:
-                raise ValueError(f"Missing caption lines for locale={loc}, slot={slot}")
+    raw_dirs = {dev: _resolve_raw_device_dir(bundle_dir, dev) for dev in DEVICE_CONFIG}
     for dev in DEVICE_CONFIG:
         for loc in locales:
             for slot in slots:
-                raw_path = bundle_dir / "raw" / dev / f"{loc}_{slot}.png"
+                raw_path = raw_dirs[dev] / f"{loc}_{slot}.png"
                 if not raw_path.is_file():
                     missing.append(str(raw_path.relative_to(bundle_dir)))
 
     first_slot = slots[0]
-    fg_source = bundle_dir / "raw" / "ipad" / f"en_{first_slot}.png"
-    if not fg_source.is_file():
+    # The sources of each locale's feature graphic: one iPad capture ("scene")
+    # or the locale's own iPhone captures of the feature_cards slots ("cards").
+    fg_sources: dict[str, list[Path]] = {}
+    if style.feature_graphic_layout == "cards":
         for loc in locales:
-            candidate = bundle_dir / "raw" / "ipad" / f"{loc}_{first_slot}.png"
-            if candidate.is_file():
-                fg_source = candidate
-                break
+            cards = [raw_dirs["iphone"] / f"{loc}_{slot}.png" for slot in spec.feature_cards]
+            fg_sources[loc] = [card for card in cards if card.is_file()]
+    else:
+        fg_source = raw_dirs["ipad"] / f"en_{first_slot}.png"
+        if not fg_source.is_file():
+            for loc in locales:
+                candidate = raw_dirs["ipad"] / f"{loc}_{first_slot}.png"
+                if candidate.is_file():
+                    fg_source = candidate
+                    break
+        fg_sources = {loc: [fg_source] if fg_source.is_file() else [] for loc in locales}
 
     if not allow_partial:
         if missing:
@@ -502,34 +988,48 @@ def build_bundle(
             )
         if not icon_path.is_file():
             raise FileNotFoundError(f"Missing feature graphic icon: {icon_path}")
-        if not fg_source.is_file():
+        if style.feature_graphic_layout == "cards":
+            for loc in locales:
+                if len(fg_sources[loc]) != len(spec.feature_cards):
+                    raise FileNotFoundError(
+                        f"Missing feature graphic card capture(s) for locale={loc} in {raw_dirs['iphone']}"
+                    )
+        elif not fg_sources[locales[0]]:
             raise FileNotFoundError(
                 f"Missing iPad raw capture for feature graphic: {fg_source}"
             )
 
-    missing_wordmarks = [loc for loc in locales if not (wordmarks.get(loc) or style.default_wordmark)]
-    if missing_wordmarks and icon_path.is_file() and fg_source.is_file():
+    fg_locales = [loc for loc in locales if fg_sources[loc]] if icon_path.is_file() else []
+    missing_wordmarks = [loc for loc in fg_locales if not (wordmarks.get(loc) or style.default_wordmark)]
+    if missing_wordmarks:
         raise ValueError(
             f"No wordmark for {missing_wordmarks}: add them to captions.json wordmarks "
             "or set compose.defaultWordmark"
         )
 
-    fonts = {loc: resolve_caption_font(loc, repo_root, style) for loc in locales}
-    wordmark_font = resolve_wordmark_font(repo_root, style)
+    fonts = {
+        loc: resolve_caption_font(loc, repo_root, style, allow_fallback_font=allow_fallback_font)
+        for loc in locales
+    }
+    wordmark_font, wordmark_index = resolve_wordmark_font(
+        repo_root, style, allow_fallback_font=allow_fallback_font
+    )
 
     with tempfile.TemporaryDirectory(dir=bundle_dir) as temp:
         staging = Path(temp)
         final_dir = staging / "final"
         upload_dir = staging / "upload"
         composed_count = 0
+        overview_rows: list[tuple[str, list[Path]]] = []
         for dev, (canvas_size, out_prefix, slot_prefix) in DEVICE_CONFIG.items():
             for loc in locales:
                 out_dir = final_dir / f"{out_prefix}-{loc}"
                 upload_slot_dir = upload_dir / f"{slot_prefix} - {LOCALE_FOLDER_NAMES[loc]}"
                 font_path, font_index = fonts[loc]
                 shot_num = 1
+                row: list[Path] = []
                 for slot in slots:
-                    raw_path = bundle_dir / "raw" / dev / f"{loc}_{slot}.png"
+                    raw_path = raw_dirs[dev] / f"{loc}_{slot}.png"
                     if not raw_path.is_file():
                         continue
                     lines = captions[loc][slot]
@@ -546,34 +1046,40 @@ def build_bundle(
                     )
                     upload_slot_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(out_png, upload_slot_dir / f"{shot_num}.png")
+                    row.append(out_png)
                     shot_num += 1
                     composed_count += 1
+                if row:
+                    overview_rows.append((f"{out_prefix}-{loc}", row))
 
         fg_count = 0
-        if fg_source.is_file() and icon_path.is_file():
-            for loc in locales:
-                font_path, font_index = fonts[loc]
-                out_fg = final_dir / "feature-graphic" / f"{loc}.png"
-                compose_feature_graphic(
-                    raw_ipad_path=fg_source,
-                    icon_path=icon_path,
-                    out_path=out_fg,
-                    wordmark=wordmarks.get(loc) or style.default_wordmark,
-                    lines=captions[loc][first_slot],
-                    caption_font_path=font_path,
-                    caption_font_index=font_index,
-                    wordmark_font_path=wordmark_font,
-                    style=style,
-                )
-                upload_fg = (
-                    upload_dir
-                    / "Google Play"
-                    / "Feature graphic"
-                    / f"{LOCALE_FOLDER_NAMES[loc]}.png"
-                )
-                upload_fg.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(out_fg, upload_fg)
-                fg_count += 1
+        for loc in fg_locales:
+            font_path, font_index = fonts[loc]
+            out_fg = final_dir / "feature-graphic" / f"{loc}.png"
+            common = dict(
+                icon_path=icon_path,
+                out_path=out_fg,
+                wordmark=wordmarks.get(loc) or style.default_wordmark,
+                lines=spec.feature_captions.get(loc) or captions[loc][first_slot],
+                caption_font_path=font_path,
+                caption_font_index=font_index,
+                wordmark_font_path=wordmark_font,
+                wordmark_font_index=wordmark_index,
+                style=style,
+            )
+            if style.feature_graphic_layout == "cards":
+                compose_card_feature_graphic(card_paths=fg_sources[loc], **common)  # type: ignore[arg-type]
+            else:
+                compose_feature_graphic(raw_ipad_path=fg_sources[loc][0], **common)  # type: ignore[arg-type]
+            upload_fg = (
+                upload_dir
+                / "Google Play"
+                / "Feature graphic"
+                / f"{LOCALE_FOLDER_NAMES[loc]}.png"
+            )
+            upload_fg.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(out_fg, upload_fg)
+            fg_count += 1
 
         app_store_zip = staging / f"{style.archive_prefix}-app-store-screenshots.zip"
         play_zip = staging / f"{style.archive_prefix}-google-play-screenshots.zip"
@@ -584,13 +1090,18 @@ def build_bundle(
             play_zip,
         )
 
-        overview_src = [
-            final_dir / "iphone63-en" / f"{slot}.png"
-            for slot in slots
-            if (final_dir / "iphone63-en" / f"{slot}.png").is_file()
-        ]
-        if overview_src:
-            _write_overview_contact_sheet(overview_src, staging / "overview.png", style.colors["bottom"])
+        background = style.colors.get("overviewBackground", style.colors["bottom"])
+        if style.overview_layout == "rows":
+            _write_overview_rows(overview_rows, staging / "overview.png", background,
+                                 style.colors.get("overviewLabel", style.colors["text"]))
+        else:
+            overview_src = [
+                final_dir / "iphone63-en" / f"{slot}.png"
+                for slot in slots
+                if (final_dir / "iphone63-en" / f"{slot}.png").is_file()
+            ]
+            if overview_src:
+                _write_overview_contact_sheet(overview_src, staging / "overview.png", background)
 
         # Keep all previous products until every capture and archive succeeds.
         # Keep backups outside automatic cleanup so interrupted recovery is reversible.
@@ -631,7 +1142,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--bundle-dir",
         required=True,
-        help="Bundle directory containing captions.json and raw/{iphone,ipad,android}/",
+        help="Bundle directory containing captions.json and raw/{iphone (or iphone63),ipad,android}/",
     )
     parser.add_argument(
         "--captions",
@@ -650,6 +1161,12 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-partial",
         action="store_true",
         help="Allow composing even if some raw captures or feature graphic inputs are missing",
+    )
+    parser.add_argument(
+        "--allow-fallback-font",
+        action="store_true",
+        help="Use DejaVu Sans or Pillow's built-in font when no caption font is found "
+        "(for offline CI tests, not for store uploads)",
     )
     args = parser.parse_args(argv)
 
@@ -672,8 +1189,9 @@ def main(argv: list[str] | None = None) -> int:
             repo_root=repo_root,
             allow_partial=args.allow_partial,
             style=style,
+            allow_fallback_font=args.allow_fallback_font,
         )
-    except (FileNotFoundError, ValueError) as e:
+    except (FileNotFoundError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
