@@ -18,8 +18,8 @@ Outputs inside --bundle-dir:
 The app's look comes from the "compose" object in its
 store/listing_rules.json: colours, fonts, the icon, the wordmark used when
 captions.json names none, the archive prefix, the screenshot proportions, and
-the feature graphic and overview layouts. Paths there are relative to the
-repository root.
+the feature graphic and overview layouts. Relative paths there are resolved
+from the repository root; absolute paths are used as given.
 """
 
 from __future__ import annotations
@@ -77,6 +77,18 @@ FEATURE_GRAPHIC_LAYOUTS = ("scene", "cards")
 OVERVIEW_LAYOUTS = ("grid", "rows")
 SLOT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 CAPTIONS_KEYS = {"slots", "captions", "wordmarks", "feature_captions", "feature_cards", "slug"}
+LISTING_RULES_SCHEMA_VERSION = 1
+LISTING_RULES_TOP_KEYS = {
+    "schemaVersion",
+    "locales",
+    "marketingPathPrefixes",
+    "retiredTerms",
+    "prohibitedPhrases",
+    "playForbiddenTerms",
+    "forbiddenPatterns",
+    "copyrightHolder",
+    "compose",
+}
 
 # Fonts tried after the app's own fonts, mainly for Linux machines.
 LINUX_FONTS: dict[str, tuple[tuple[str, tuple[int, ...]], ...]] = {
@@ -203,6 +215,14 @@ class ComposeStyle:
             raise ValueError(f"Malformed JSON in {path}: {e}") from None
         if not isinstance(data, dict):
             raise ValueError(f"Invalid {path}: expected a JSON object")
+        if (type(data.get("schemaVersion")) is not int
+                or data["schemaVersion"] != LISTING_RULES_SCHEMA_VERSION):
+            raise ValueError(
+                f"Invalid {path}: schemaVersion must be {LISTING_RULES_SCHEMA_VERSION}"
+            )
+        unknown_top = sorted(set(data) - LISTING_RULES_TOP_KEYS)
+        if unknown_top:
+            raise ValueError(f"Invalid {path}: unknown keys {unknown_top}")
         return cls.from_json(data.get("compose", {}), source=str(path))
 
     @classmethod
@@ -218,13 +238,16 @@ class ComposeStyle:
         if unknown:
             raise fail(f"unknown keys {unknown}")
         colors = dict(DEFAULT_COLORS)
-        for key, value in (data.get("colors") or {}).items():
+        raw_colors = data.get("colors", {})
+        if not isinstance(raw_colors, dict):
+            raise fail("colors must be a JSON object")
+        for key, value in raw_colors.items():
             if key not in COLOR_KEYS or not (isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value)):
                 raise fail(f"colors take {list(COLOR_KEYS)} as #rrggbb")
             colors[key] = tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))  # type: ignore[assignment]
 
         def font_map(key: str, allowed: tuple[str, ...]) -> dict[str, FontRef]:
-            raw = data.get(key) or {}
+            raw = data.get(key, {})
             if not isinstance(raw, dict) or not all(k in allowed for k in raw):
                 raise fail(f"{key} map {list(allowed)} to fonts")
             parsed = {k: _parse_font_ref(v) for k, v in raw.items()}
@@ -245,7 +268,7 @@ class ComposeStyle:
             raise fail("defaultWordmark must be a string")
         box = data.get("featureSceneBox", list(FEATURE_SCENE_BOX))
         if (not isinstance(box, list) or len(box) != 4
-                or not all(isinstance(v, int) and v >= 0 for v in box)
+                or not all(not isinstance(v, bool) and isinstance(v, int) and v >= 0 for v in box)
                 or box[0] >= box[2] or box[1] >= box[3] or box[2] > 2064 or box[3] > 2752):
             raise fail("featureSceneBox is [left, top, right, bottom] inside 2064x2752")
         screenshot = ScreenshotLayout.from_json(data.get("screenshot", {}), fail)
@@ -301,13 +324,11 @@ def _validate_env_font(env_font: str, env_index: str | None, var_name: str) -> t
 
 
 def _font_file(ref: FontRef | None, repo_root: Path) -> tuple[str, int] | None:
-    """A configured font (relative to the repository root) that exists on this machine."""
+    """A configured font (relative to repo_root, or absolute) that loads on this machine."""
     if ref is None:
         return None
     rel, index = (ref, 0) if isinstance(ref, str) else ref
-    if (repo_root / rel).is_file():
-        return str(repo_root / rel), index
-    return None
+    return _try_truetype(str(repo_root / rel), index)
 
 
 def _load_font(font_path: str | None, size: int, index: int = 0) -> ImageFont.FreeTypeFont:
@@ -343,13 +364,19 @@ def resolve_caption_font(
     With allow_fallback_font a missing font falls back to DejaVu Sans or
     Pillow's built-in font (returned as None) instead of stopping.
     """
-    env_var = f"CAPTION_FONT_{locale.upper()}" if os.environ.get(f"CAPTION_FONT_{locale.upper()}") else "CAPTION_FONT"
-    env_font = os.environ.get(env_var)
-    env_index = os.environ.get(
-        f"CAPTION_FONT_INDEX_{locale.upper()}"
-    ) or os.environ.get("CAPTION_FONT_INDEX")
-    if env_font:
-        return _validate_env_font(env_font, env_index, env_var)
+    locale_var = f"CAPTION_FONT_{locale.upper()}"
+    if os.environ.get(locale_var):
+        return _validate_env_font(
+            os.environ[locale_var],
+            os.environ.get(f"CAPTION_FONT_INDEX_{locale.upper()}"),
+            locale_var,
+        )
+    if os.environ.get("CAPTION_FONT"):
+        return _validate_env_font(
+            os.environ["CAPTION_FONT"],
+            os.environ.get("CAPTION_FONT_INDEX"),
+            "CAPTION_FONT",
+        )
 
     preferred = _font_file(style.preferred_fonts.get(locale), repo_root)
     if preferred:
@@ -368,9 +395,9 @@ def resolve_caption_font(
         if app_font:
             return app_font
 
-    hiragino = Path("/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc")
-    if hiragino.is_file():
-        return str(hiragino), 0
+    hiragino = _try_truetype("/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc", 0)
+    if hiragino:
+        return hiragino
 
     for key in (locale, "fallback"):
         app_font = _font_file(style.fonts.get(key), repo_root)

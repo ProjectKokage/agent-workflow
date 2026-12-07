@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import io
 import json
 import functools
@@ -2242,6 +2243,403 @@ class StoreListingUnitTests(unittest.TestCase):
             captions.write_text(json.dumps({**good, "slug": "example", "slots": [f"0{i}" for i in range(1, 7)],
                                             "captions": {"en": {f"0{i}": ["x"] for i in range(1, 7)}}}))
             self.assertEqual(cs.load_captions(captions, style).feature_cards, ["02", "05"])
+
+    def test_review_hardening_sync_and_credentials(self) -> None:
+        # Strict schemaVersion (bool/float rejected) and app-owned playForbiddenTerms.
+        for bad_ver in (True, False, 1.0, "1", 2):
+            with self.subTest(schemaVersion=bad_ver), self.assertRaises(ssl.StoreSyncError):
+                ssl.ListingRules.from_json({"schemaVersion": bad_ver})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = populate_synthetic_bundle(root, version="2.0.0")
+            listing = bundle_dir / "listing_copy.md"
+            text = listing.read_text(encoding="utf-8")
+            # Non-Apple Play text like "Silent mode" / "スマートホーム" is allowed by default.
+            target_line = "Kokage lets you talk with a 3D AI character on your phone using on-device machine learning or Kokage Cloud."
+            self.assertIn(target_line, text)
+            listing.write_text(
+                text.replace(target_line, f"{target_line} Includes Silent mode and スマートホーム."),
+                encoding="utf-8",
+            )
+            config = ssl.StoreMetadataConfig(
+                ios_bundle_id="com.example.app",
+                android_package="com.example.app",
+                marketing_origin="https://example.test",
+            )
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=config,
+                expected_version="2.0.0",
+                store="google-play",
+                rules=ssl.ListingRules(),
+            )
+            custom_rules = ssl.ListingRules.from_json({
+                "schemaVersion": 1,
+                "playForbiddenTerms": ["Silent mode", "スマートホーム"],
+            })
+            with self.assertRaisesRegex(ssl.StoreSyncError, "PLAY-FORBIDDEN 'Silent mode'"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir,
+                    config=config,
+                    expected_version="2.0.0",
+                    store="google-play",
+                    rules=custom_rules,
+                )
+
+            # Explicit credential flags succeed with secrets_dir=None.
+            key_path = root / "AuthKey_ABCDE12345.p8"
+            key_path.write_text("dummy-p8", encoding="utf-8")
+            issuer_uuid = "11111111-2222-3333-4444-555555555555"
+            asc_creds = ssl.discover_app_store_credentials(
+                secrets_dir=None,
+                explicit_key=str(key_path),
+                explicit_issuer_id=issuer_uuid,
+            )
+            self.assertEqual((asc_creds.key_id, asc_creds.issuer_id), ("ABCDE12345", issuer_uuid))
+
+            sa_path = root / "sa.json"
+            sa_path.write_text(json.dumps({
+                "type": "service_account",
+                "client_email": "bot@example.iam.gserviceaccount.com",
+                "private_key": "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }), encoding="utf-8")
+            gp_creds = ssl.discover_google_play_credentials(
+                secrets_dir=None, explicit_path=str(sa_path)
+            )
+            self.assertEqual(gp_creds.client_email, "bot@example.iam.gserviceaccount.com")
+
+            # Missing image raises StoreSyncError (not raw FileNotFoundError) in both helpers.
+            img_path = root / "gone.png"
+            img_path.write_bytes(make_minimal_png(1024, 500))
+            asset = ssl.inspect_store_image(
+                img_path,
+                index=1,
+                upload_name="feature_graphic.png",
+                validate_dimensions=lambda w, h: (w, h) == (1024, 500),
+                dimension_description="1024x500",
+            )
+            img_path.unlink()
+            with self.assertRaises(ssl.StoreSyncError):
+                asset.read_verified_bytes()
+            with self.assertRaises(ssl.StoreSyncError):
+                ssl.inspect_store_image(
+                    img_path,
+                    index=1,
+                    upload_name="feature_graphic.png",
+                    validate_dimensions=lambda w, h: (w, h) == (1024, 500),
+                    dimension_description="1024x500",
+                )
+
+        # URL hardening: C1/Unicode whitespace and query/fragment on API base URLs.
+        for bad_url in (
+            "https://example.test\x85/v1",
+            "https://example.test\xa0/v1",
+            "https://example.test\u2000/v1",
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaises(ssl.StoreSyncError):
+                ssl._parse_strict_https_url(bad_url, context="test")
+
+        dummy_asc_creds = ssl.AppStoreCredentials(
+            key_path=Path("/nonexistent.p8"),
+            key_id="ABCDE12345",
+            issuer_id="11111111-2222-3333-4444-555555555555",
+        )
+        dummy_gp_creds = ssl.GooglePlayCredentials(
+            service_account_path=Path("/nonexistent.json"),
+            client_email="bot@example.iam.gserviceaccount.com",
+            private_key_pem="dummy",
+            token_uri="https://oauth2.googleapis.com/token",
+        )
+        with self.assertRaises(ssl.StoreSyncError):
+            ssl.AppStoreConnectSync(
+                credentials=dummy_asc_creds,
+                ios_bundle_id="com.example.app",
+                base_url="https://api.example.test?foo=bar",
+            )
+        with self.assertRaises(ssl.StoreSyncError):
+            ssl.GooglePlaySync(
+                credentials=dummy_gp_creds,
+                package_name="com.example.app",
+                api_base_url="https://api.example.test#frag",
+            )
+        # Invalid Android package names (including path traversal) are refused.
+        for bad_pkg in ("", "singleword", "com.example/../../evil", "com.example?x=1", "1com.bad"):
+            with self.subTest(bad_pkg=bad_pkg), self.assertRaises(ssl.StoreSyncError):
+                ssl.GooglePlaySync(credentials=dummy_gp_creds, package_name=bad_pkg)
+
+        # CLI validation: empty --play-edit-id and --play-send-for-review outside apply.
+        for bad_cli in (
+            ["--bundle-dir", "b", "--mode", "verify", "--play-edit-id", ""],
+            ["--bundle-dir", "b", "--mode", "dry-run", "--play-send-for-review"],
+            ["--bundle-dir", "b", "--mode", "check", "--play-send-for-review"],
+        ):
+            with self.subTest(bad_cli=bad_cli), mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as ctx:
+                    ssl.main(bad_cli)
+                self.assertEqual(ctx.exception.code, 2)
+
+        # Direct verify() refuses empty/malformed edit_id.
+        gp = ssl.GooglePlaySync(credentials=dummy_gp_creds, package_name="com.example.app")
+        with self.assertRaises(ssl.StoreSyncError):
+            gp.verify(
+                ssl.StoreListingBundle(app_store_locales=[], google_play_locales=[], checked_field_count=0),
+                edit_id="",
+            )
+
+    def test_review_hardening_asc_first_release_and_play_null_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = populate_synthetic_bundle(root, version="0.1.0")
+            config = ssl.StoreMetadataConfig(
+                ios_bundle_id="com.example.app",
+                android_package="com.example.app",
+                marketing_origin="https://example.test",
+            )
+            bundle = ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=config,
+                expected_version="0.1.0",
+                store="all",
+                rules=ssl.ListingRules(locales=("en",)),
+            )
+
+            # First-release ASC reuse & retarget preserve existing copyright and releaseType
+            # without needing copyright_holder.
+            key_path = root / "AuthKey_ABCDE12345.p8"
+            gen_p8 = subprocess.run(
+                [ssl._openssl_bin(), "ecparam", "-name", "prime256v1", "-genkey", "-noout"],
+                capture_output=True,
+                check=True,
+            )
+            key_path.write_bytes(gen_p8.stdout)
+            creds = ssl.AppStoreCredentials(
+                key_path=key_path,
+                key_id="ABCDE12345",
+                issuer_id="11111111-2222-3333-4444-555555555555",
+            )
+            version_attrs: dict[str, Any] = {
+                "platform": "IOS",
+                "versionString": "1.0",
+                "appStoreState": "PREPARE_FOR_SUBMISSION",
+                "copyright": "2026 Existing Corp",
+                "releaseType": "AFTER_APPROVAL",
+            }
+            patched_attrs: list[dict[str, Any]] = []
+            incomplete_once = {"fired": False}
+            asc_state: dict[str, Any] = {
+                "next_id": 1,
+                "info_locs": [],
+                "vlocs": [],
+                "sets": [],
+                "shots": {},
+            }
+
+            def alloc(prefix: str) -> str:
+                asc_state["next_id"] += 1
+                return f"{prefix}-{asc_state['next_id']}"
+
+            def asc_transport(
+                method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+            ) -> tuple[int, bytes]:
+                if url.startswith("https://storage.example.test/"):
+                    return 200, b""
+                path = urllib.parse.urlsplit(url).path
+                req = json.loads(body.decode("utf-8")) if body else {}
+                if method == "GET" and path == "/v1/apps":
+                    if not incomplete_once["fired"]:
+                        incomplete_once["fired"] = True
+                        raise http.client.IncompleteRead(b"partial")
+                    return 200, json.dumps({
+                        "data": [{"id": "app-1", "attributes": {"bundleId": "com.example.app"}}]
+                    }).encode()
+                if method == "GET" and path == "/v1/apps/app-1/appStoreVersions":
+                    return 200, json.dumps({
+                        "data": [{"id": "ver-1", "attributes": dict(version_attrs)}]
+                    }).encode()
+                if method == "PATCH" and path == "/v1/appStoreVersions/ver-1":
+                    attrs = req["data"]["attributes"]
+                    patched_attrs.append(attrs)
+                    version_attrs.update(attrs)
+                    return 200, json.dumps({"data": {"id": "ver-1", "attributes": dict(version_attrs)}}).encode()
+                if method == "GET" and path == "/v1/apps/app-1/appInfos":
+                    return 200, json.dumps({
+                        "data": [{"id": "info-1", "attributes": {"state": "PREPARE_FOR_SUBMISSION"}}]
+                    }).encode()
+                if method == "GET" and path.endswith("/appInfoLocalizations"):
+                    return 200, json.dumps({"data": asc_state["info_locs"]}).encode()
+                if method == "POST" and path == "/v1/appInfoLocalizations":
+                    rec = {"id": alloc("il"), "attributes": dict(req["data"]["attributes"])}
+                    asc_state["info_locs"].append(rec)
+                    return 201, json.dumps({"data": rec}).encode()
+                if method == "GET" and path.endswith("/appStoreVersionLocalizations"):
+                    return 200, json.dumps({"data": asc_state["vlocs"]}).encode()
+                if method == "POST" and path == "/v1/appStoreVersionLocalizations":
+                    rec = {"id": alloc("vl"), "attributes": dict(req["data"]["attributes"])}
+                    asc_state["vlocs"].append(rec)
+                    return 201, json.dumps({"data": rec}).encode()
+                if method == "GET" and path.endswith("/appScreenshotSets"):
+                    return 200, json.dumps({"data": asc_state["sets"]}).encode()
+                if method == "POST" and path == "/v1/appScreenshotSets":
+                    rec = {"id": alloc("set"), "attributes": dict(req["data"]["attributes"])}
+                    asc_state["sets"].append(rec)
+                    asc_state["shots"][rec["id"]] = []
+                    return 201, json.dumps({"data": rec}).encode()
+                if method == "GET" and path.endswith("/appScreenshots"):
+                    set_id = path.split("/")[-2]
+                    return 200, json.dumps({"data": asc_state["shots"].get(set_id, [])}).encode()
+                if method == "POST" and path == "/v1/appScreenshots":
+                    set_id = req["data"]["relationships"]["appScreenshotSet"]["data"]["id"]
+                    req_attrs = req["data"]["attributes"]
+                    shot_id = alloc("shot")
+                    rec = {
+                        "id": shot_id,
+                        "attributes": {
+                            "fileName": req_attrs["fileName"],
+                            "fileSize": req_attrs["fileSize"],
+                            "sourceFileChecksum": None,
+                            "assetDeliveryState": {"state": "AWAITING_UPLOAD"},
+                            "uploadOperations": [{
+                                "method": "PUT",
+                                "url": f"https://storage.example.test/{shot_id}",
+                                "offset": 0,
+                                "length": req_attrs["fileSize"],
+                                "requestHeaders": [],
+                            }],
+                        },
+                    }
+                    asc_state["shots"].setdefault(set_id, []).append(rec)
+                    return 201, json.dumps({"data": rec}).encode()
+                if method == "PATCH" and path.startswith("/v1/appScreenshots/"):
+                    shot_id = path.rsplit("/", 1)[1]
+                    for shots in asc_state["shots"].values():
+                        for shot in shots:
+                            if shot["id"] == shot_id:
+                                shot["attributes"]["sourceFileChecksum"] = req["data"]["attributes"]["sourceFileChecksum"]
+                                shot["attributes"]["assetDeliveryState"] = {"state": "COMPLETE"}
+                                return 200, json.dumps({"data": shot}).encode()
+                if method == "PATCH" and path.endswith("/relationships/appScreenshots"):
+                    return 204, b""
+                raise AssertionError(f"Unhandled ASC request: {method} {url}")
+
+            asc = ssl.AppStoreConnectSync(
+                credentials=creds,
+                ios_bundle_id="com.example.app",
+                transport=asc_transport,
+                clock=lambda: 1_796_400_000.0,
+                sleep=lambda _s: None,
+                log=lambda _m: None,
+                copyright_holder=None,
+            )
+            # Retarget 1.0 -> 0.1.0 succeeds (also retrying the transient IncompleteRead) and keeps
+            # existing copyright & releaseType untouched.
+            asc.dry_run(bundle, "0.1.0")
+            self.assertTrue(incomplete_once["fired"])
+            asc.apply(bundle, "0.1.0", poll_seconds=10.0)
+            self.assertEqual(patched_attrs, [{"versionString": "0.1.0"}])
+            self.assertEqual(version_attrs["copyright"], "2026 Existing Corp")
+            self.assertEqual(version_attrs["releaseType"], "AFTER_APPROVAL")
+            # Subsequent reuse on 0.1.0 with copyright_holder=None also succeeds.
+            asc.dry_run(bundle, "0.1.0")
+
+            # Google Play dry_run and verify tolerate "releaseNotes": null without TypeError.
+            gen_rsa = subprocess.run(
+                [ssl._openssl_bin(), "genrsa", "2048"],
+                capture_output=True,
+                check=True,
+            )
+            gp_creds = ssl.GooglePlayCredentials(
+                service_account_path=root / "sa.json",
+                client_email="bot@example.iam.gserviceaccount.com",
+                private_key_pem=gen_rsa.stdout.decode("utf-8"),
+                token_uri="https://oauth2.googleapis.com/token",
+            )
+            saved_track_notes: list[dict[str, Any]] = []
+
+            def gp_transport(
+                method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+            ) -> tuple[int, bytes]:
+                if url == "https://oauth2.googleapis.com/token":
+                    return 200, json.dumps({"access_token": "tok", "expires_in": 3600}).encode()
+                path = urllib.parse.urlsplit(url).path
+                if method == "POST" and path.endswith("/edits"):
+                    return 200, json.dumps({"id": "edit-1"}).encode()
+                if method == "GET" and path.endswith("/tracks/internal"):
+                    return 200, json.dumps({
+                        "track": "internal",
+                        "releases": [{"status": "draft", "versionCodes": ["42"], "releaseNotes": None}],
+                    }).encode()
+                if method == "PUT" and path.endswith("/tracks/internal"):
+                    payload = json.loads(body.decode("utf-8"))
+                    saved_track_notes[:] = payload["releases"][0]["releaseNotes"]
+                    return 200, body
+                if method in ("PUT", "DELETE", "POST"):
+                    return 200, b"{}"
+                raise AssertionError(f"Unhandled Play request: {method} {url}")
+
+            gp = ssl.GooglePlaySync(
+                credentials=gp_creds,
+                package_name="com.example.app",
+                transport=gp_transport,
+                sleep=lambda _s: None,
+                log=lambda _m: None,
+            )
+            gp.dry_run(bundle, play_track="internal", version_code="42")
+            self.assertEqual(len(saved_track_notes), 1)
+            self.assertEqual(saved_track_notes[0]["language"], "en-US")
+            with self.assertRaisesRegex(ssl.StoreSyncError, "Release notes mismatch"):
+                gp.verify(bundle, edit_id="edit-1", play_track="internal", version_code="42")
+
+    def test_review_hardening_compose_validation_and_env_pairing(self) -> None:
+        # ComposeStyle.from_json rejects non-dict colors/fonts and bool featureSceneBox.
+        for bad in (
+            {"colors": 123},
+            {"colors": ["#112233"]},
+            {"colors": []},
+            {"colors": False},
+            {"fonts": []},
+            {"preferredFonts": False},
+            {"featureSceneBox": [False, False, True, True]},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cs.ComposeStyle.from_json(bad)
+
+        # ComposeStyle.load validates schemaVersion and top-level keys.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "store").mkdir()
+            rules_path = root / "store" / "listing_rules.json"
+            for bad_top in (
+                {"compose": {}},
+                {"schemaVersion": True, "compose": {}},
+                {"schemaVersion": 2, "compose": {}},
+                {"schemaVersion": 1, "composed": {}},
+            ):
+                rules_path.write_text(json.dumps(bad_top), encoding="utf-8")
+                with self.subTest(bad_top=bad_top), self.assertRaises(ValueError):
+                    cs.ComposeStyle.load(root)
+
+            # _font_file validates the font loads (unreadable file falls through).
+            broken_font = root / "broken.ttf"
+            broken_font.write_bytes(b"not a truetype font")
+            self.assertIsNone(cs._font_file("broken.ttf", root))
+
+            # CAPTION_FONT_<LOCALE> does not inherit global CAPTION_FONT_INDEX,
+            # and global CAPTION_FONT does not inherit CAPTION_FONT_INDEX_<LOCALE>.
+            real_font = find_test_font()
+            style = cs.ComposeStyle(fonts={"fallback": real_font})
+            with mock.patch.dict(os.environ, {}, clear=False):
+                for key in ("CAPTION_FONT", "CAPTION_FONT_INDEX", "CAPTION_FONT_EN", "CAPTION_FONT_INDEX_EN"):
+                    os.environ.pop(key, None)
+                os.environ["CAPTION_FONT"] = real_font
+                os.environ["CAPTION_FONT_INDEX"] = "999"
+                os.environ["CAPTION_FONT_EN"] = real_font
+                self.assertEqual(cs.resolve_caption_font("en", root, style), (real_font, 0))
+                os.environ.pop("CAPTION_FONT_EN")
+                os.environ["CAPTION_FONT_INDEX"] = "0"
+                os.environ["CAPTION_FONT_INDEX_EN"] = "999"
+                self.assertEqual(cs.resolve_caption_font("en", root, style), (real_font, 0))
 
 
 if __name__ == "__main__":

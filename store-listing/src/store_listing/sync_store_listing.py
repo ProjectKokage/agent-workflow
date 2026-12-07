@@ -15,6 +15,7 @@ import argparse
 import base64
 import datetime as dt
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -51,6 +52,14 @@ MAX_PLAY_PHONE_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB
 MAX_PLAY_FEATURE_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MiB
 
 IDEMPOTENT_METHODS = frozenset({"GET", "PUT", "PATCH", "DELETE"})
+NETWORK_EXCEPTIONS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    TimeoutError,
+    socket.timeout,
+    OSError,
+)
+ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 
 APP_STORE_FIELD_LIMITS = {
     "name": 30,
@@ -78,16 +87,11 @@ GOOGLE_PLAY_FORBIDDEN_ASCII_TERMS = (
     "Mac",
     "HomeKit",
     "offer code",
-    "Silent mode",
     "VoiceOver",
 )
 
 GOOGLE_PLAY_FORBIDDEN_CJK_TERMS = (
-    "スマートホーム",
     "オファーコード",
-    "消音モード",
-    "静音模式",
-    "靜音模式",
 )
 
 # Text an author left for the owner to fill in before the listing ships.
@@ -261,7 +265,9 @@ def _safe_url_for_log(url: str) -> str:
         return "<invalid-url>"
 
 
-def _parse_strict_https_url(url: Any, *, context: str) -> tuple[str, int]:
+def _parse_strict_https_url(
+    url: Any, *, context: str, allow_query_or_fragment: bool = True
+) -> tuple[str, int]:
     """Return the lower-case host and port of a canonical HTTPS URL.
 
     Refuses whitespace and control characters, userinfo, backslashes, bad ports
@@ -270,7 +276,7 @@ def _parse_strict_https_url(url: Any, *, context: str) -> tuple[str, int]:
     """
     if not isinstance(url, str) or not url:
         raise StoreSyncError(f"Empty or non-string URL for {context}")
-    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+    if any(ord(c) <= 0x20 or 0x7F <= ord(c) <= 0x9F or c.isspace() for c in url):
         raise StoreSyncError(
             f"Refusing URL containing whitespace or control characters for {context}: "
             f"{_safe_url_for_log(url)}"
@@ -289,6 +295,10 @@ def _parse_strict_https_url(url: Any, *, context: str) -> tuple[str, int]:
             f"Refusing URL with userinfo or disallowed netloc characters for {context}: "
             f"{_safe_url_for_log(url)}"
         )
+    if not allow_query_or_fragment and (parts.query or parts.fragment):
+        raise StoreSyncError(
+            f"Refusing URL with query or fragment for {context}: {_safe_url_for_log(url)}"
+        )
     try:
         port = parts.port
     except ValueError:
@@ -302,15 +312,32 @@ def _parse_strict_https_url(url: Any, *, context: str) -> tuple[str, int]:
     return host, 443 if port is None else port
 
 
-def _require_https_url(url: str, *, context: str) -> None:
-    _parse_strict_https_url(url, context=context)
+def _require_https_url(
+    url: str, *, context: str, allow_query_or_fragment: bool = True
+) -> None:
+    _parse_strict_https_url(
+        url, context=context, allow_query_or_fragment=allow_query_or_fragment
+    )
 
 
-def _https_origin(url: str, *, context: str) -> str:
+def _https_origin(
+    url: str, *, context: str, allow_query_or_fragment: bool = True
+) -> str:
     """https://host or https://host:port, with the default port left out."""
-    host, port = _parse_strict_https_url(url, context=context)
+    host, port = _parse_strict_https_url(
+        url, context=context, allow_query_or_fragment=allow_query_or_fragment
+    )
     shown_host = f"[{host}]" if ":" in host else host
     return f"https://{shown_host}" if port == 443 else f"https://{shown_host}:{port}"
+
+
+def _validate_android_package(package_name: Any, *, context: str) -> str:
+    if not isinstance(package_name, str):
+        raise StoreSyncError(f"Invalid Android package name for {context}")
+    cleaned = package_name.strip()
+    if not ANDROID_PACKAGE_RE.fullmatch(cleaned):
+        raise StoreSyncError(f"Invalid Android package name for {context}: {cleaned!r}")
+    return cleaned
 
 
 def _optional_https_url(raw: Any, *, field: str, source: Path | str) -> str | None:
@@ -363,6 +390,7 @@ class ListingRules:
     marketing_path_prefixes: dict[str, str] | None = None
     retired_terms: tuple[str, ...] = ()
     prohibited_phrases: tuple[str, ...] = ()
+    play_forbidden_terms: tuple[str, ...] = ()
     forbidden_patterns: tuple[ForbiddenPattern, ...] = ()
     copyright_holder: str | None = None
 
@@ -386,10 +414,12 @@ class ListingRules:
 
         if not isinstance(data, dict):
             raise fail("expected a JSON object")
-        if data.get("schemaVersion") != LISTING_RULES_SCHEMA_VERSION:
+        if (type(data.get("schemaVersion")) is not int
+                or data["schemaVersion"] != LISTING_RULES_SCHEMA_VERSION):
             raise fail(f"schemaVersion must be {LISTING_RULES_SCHEMA_VERSION}")
         known = {"schemaVersion", "locales", "marketingPathPrefixes", "retiredTerms",
-                 "prohibitedPhrases", "forbiddenPatterns", "copyrightHolder", "compose"}
+                 "prohibitedPhrases", "playForbiddenTerms", "forbiddenPatterns",
+                 "copyrightHolder", "compose"}
         unknown = sorted(set(data) - known)
         if unknown:
             raise fail(f"unknown keys {unknown}")
@@ -431,6 +461,7 @@ class ListingRules:
             marketing_path_prefixes=dict(prefixes) if prefixes is not None else None,
             retired_terms=strings("retiredTerms"),
             prohibited_phrases=strings("prohibitedPhrases"),
+            play_forbidden_terms=strings("playForbiddenTerms"),
             forbidden_patterns=tuple(patterns),
             copyright_holder=holder.strip() if holder else None,
         )
@@ -506,8 +537,16 @@ class StoreMetadataConfig:
         cli_marketing = _optional_https_url(
             marketing_origin, field="--marketing-origin", source="the command line"
         )
-        resolved_ios = ios_bundle_id or file_ios
-        resolved_android = android_package or file_android
+        resolved_ios = (ios_bundle_id.strip() if ios_bundle_id else None) or file_ios
+        resolved_android_raw = (android_package.strip() if android_package else None) or file_android
+        resolved_android = (
+            _validate_android_package(
+                resolved_android_raw,
+                context="--android-package" if android_package else f"androidApplicationId in {common_path}",
+            )
+            if resolved_android_raw
+            else None
+        )
         resolved_marketing = cli_marketing or file_marketing
         resolved_origin = (
             _https_origin(resolved_marketing, context="marketing URL") if resolved_marketing else None
@@ -576,8 +615,11 @@ class StoreImageAsset:
     sha256_hex: str
 
     def read_verified_bytes(self) -> bytes:
-        with self.path.open("rb") as stream:
-            data = stream.read(self.byte_length + 1)
+        try:
+            with self.path.open("rb") as stream:
+                data = stream.read(self.byte_length + 1)
+        except OSError as e:
+            raise StoreSyncError(f"Failed to read verified image {self.path}: {e}") from None
         if len(data) != self.byte_length or hashlib.sha256(data).hexdigest() != self.sha256_hex:
             raise StoreSyncError(f"Image changed since validation: {self.path}")
         return data
@@ -687,13 +729,19 @@ def inspect_store_image(
     dimension_description: str,
     max_bytes: int = MAX_ASC_IMAGE_BYTES,
 ) -> StoreImageAsset:
-    size = path.stat().st_size
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        raise StoreSyncError(f"Failed to stat image {path}: {e}") from None
     if size <= 0 or size > max_bytes:
         raise StoreSyncError(
             f"Image size {size} B out of bounds (1..{max_bytes} B): {path}"
         )
-    with path.open("rb") as stream:
-        data = stream.read(size + 1)
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(size + 1)
+    except OSError as e:
+        raise StoreSyncError(f"Failed to read image {path}: {e}") from None
     if len(data) != size:
         raise StoreSyncError(f"Image changed during validation: {path}")
     ext = path.suffix.lower()
@@ -890,6 +938,12 @@ def load_and_validate_bundle(
                     errors.append(f"PLAY-FORBIDDEN '{term}' in [{section}] {label}")
             for term in GOOGLE_PLAY_FORBIDDEN_CJK_TERMS:
                 if term in value:
+                    errors.append(f"PLAY-FORBIDDEN '{term}' in [{section}] {label}")
+            for term in rules.play_forbidden_terms:
+                if term.isascii():
+                    if re.search(rf"(?<![A-Za-z]){re.escape(term)}(?![A-Za-z])", value, re.IGNORECASE):
+                        errors.append(f"PLAY-FORBIDDEN '{term}' in [{section}] {label}")
+                elif term in value:
                     errors.append(f"PLAY-FORBIDDEN '{term}' in [{section}] {label}")
         if is_keywords:
             if re.search(r",\s", value):
@@ -1135,7 +1189,7 @@ def load_and_validate_bundle(
 
 def discover_app_store_credentials(
     *,
-    secrets_dir: Path,
+    secrets_dir: Path | None = None,
     explicit_key: str | None = None,
     explicit_key_id: str | None = None,
     explicit_issuer_id: str | None = None,
@@ -1145,6 +1199,10 @@ def discover_app_store_credentials(
         if not key_path.is_file():
             raise StoreSyncError(f"App Store Connect key file not found: {key_path}")
     else:
+        if secrets_dir is None:
+            raise StoreSyncError(
+                "Pass --secrets-dir, set STORE_SECRETS_DIR, or pass --asc-key"
+            )
         if not secrets_dir.is_dir():
             raise StoreSyncError(
                 f"Secrets directory not found: {secrets_dir} (pass --secrets-dir or --asc-key)"
@@ -1178,7 +1236,7 @@ def discover_app_store_credentials(
         m = KEY_ID_FROM_NAME_RE.search(key_path.name)
         if m:
             key_id = m.group(1)
-        else:
+        elif secrets_dir is not None:
             key_id_file = secrets_dir / "asc_key_id.txt"
             if key_id_file.is_file():
                 key_id = key_id_file.read_text(encoding="utf-8").strip()
@@ -1199,15 +1257,22 @@ def discover_app_store_credentials(
                     f"Invalid --asc-issuer-id (neither UUID nor existing file): {candidate}"
                 )
             issuer_id = issuer_file.read_text(encoding="utf-8").strip()
-    else:
+    elif secrets_dir is not None:
         for fname in ("asc_issuer_id.txt", "issuer_id.txt"):
             cand_file = secrets_dir / fname
             if cand_file.is_file():
                 issuer_id = cand_file.read_text(encoding="utf-8").strip()
                 break
-    if not issuer_id or not UUID_RE.match(issuer_id):
+    else:
         raise StoreSyncError(
-            f"Could not read valid UUID Issuer ID from {secrets_dir}/asc_issuer_id.txt; pass --asc-issuer-id"
+            "Pass --secrets-dir, set STORE_SECRETS_DIR, or pass --asc-issuer-id"
+        )
+    if not issuer_id or not UUID_RE.match(issuer_id):
+        source_hint = (
+            f"{secrets_dir}/asc_issuer_id.txt" if secrets_dir is not None else "--asc-issuer-id"
+        )
+        raise StoreSyncError(
+            f"Could not read valid UUID Issuer ID from {source_hint}; pass --asc-issuer-id"
         )
 
     return AppStoreCredentials(key_path=key_path, key_id=key_id, issuer_id=issuer_id)
@@ -1215,7 +1280,7 @@ def discover_app_store_credentials(
 
 def discover_google_play_credentials(
     *,
-    secrets_dir: Path,
+    secrets_dir: Path | None = None,
     explicit_path: str | None = None,
 ) -> GooglePlayCredentials:
     if explicit_path:
@@ -1223,6 +1288,10 @@ def discover_google_play_credentials(
         if not sa_path.is_file():
             raise StoreSyncError(f"Google Play service account not found: {sa_path}")
     else:
+        if secrets_dir is None:
+            raise StoreSyncError(
+                "Pass --secrets-dir, set STORE_SECRETS_DIR, or pass --play-service-account"
+            )
         if not secrets_dir.is_dir():
             raise StoreSyncError(
                 f"Secrets directory not found: {secrets_dir} (pass --secrets-dir or --play-service-account)"
@@ -1354,10 +1423,8 @@ def sign_rs256_jwt(
     with tempfile.TemporaryDirectory() as tmp_dir:
         key_file = Path(tmp_dir) / "sa.pem"
         fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, private_key_pem.encode("utf-8"))
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(private_key_pem.encode("utf-8"))
         res = subprocess.run(
             [_openssl_bin(), "dgst", "-sha256", "-sign", str(key_file)],
             input=signing_input,
@@ -1450,7 +1517,9 @@ class AppStoreConnectSync:
         self._sleep = sleep
         self._log = log
         self._base_url = base_url.rstrip("/")
-        self._origin = _https_origin(self._base_url, context="ASC base URL")
+        self._origin = _https_origin(
+            self._base_url, context="ASC base URL", allow_query_or_fragment=False
+        )
         self._cached_jwt: str | None = None
         self._cached_jwt_iat: float = 0.0
 
@@ -1503,7 +1572,7 @@ class AppStoreConnectSync:
                 headers["Content-Type"] = "application/json"
             try:
                 status, raw = self._transport(method, url, headers, body, 30.0)
-            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
+            except NETWORK_EXCEPTIONS as e:
                 if method in IDEMPOTENT_METHODS and attempt < max_attempts:
                     delay = float(2**attempt)
                     self._log(
@@ -1600,7 +1669,7 @@ class AppStoreConnectSync:
                 # Never forward App Store Connect Authorization headers to
                 # pre-signed storage URLs; pass only Apple's requestHeaders.
                 status, raw = self._transport(method, url, dict(headers), chunk, 60.0)
-            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
+            except NETWORK_EXCEPTIONS as e:
                 if attempt < 3:
                     self._sleep(float(2**attempt))
                     continue
@@ -1654,6 +1723,13 @@ class AppStoreConnectSync:
             self._version_state(v) in APP_STORE_LIVE_STATES for v in ios_versions
         )
 
+    def _inherit_release_type(self, ios_versions: list[dict[str, Any]]) -> str:
+        for v in ios_versions:
+            if self._version_state(v) in APP_STORE_LIVE_STATES:
+                attrs = v.get("attributes") or {}
+                return str(attrs.get("releaseType") or "MANUAL")
+        return "MANUAL"
+
     def _inherit_defaults(self, ios_versions: list[dict[str, Any]]) -> tuple[str, str]:
         year = dt.datetime.fromtimestamp(self._clock(), tz=dt.timezone.utc).year
         for v in ios_versions:
@@ -1663,6 +1739,17 @@ class AppStoreConnectSync:
                 release_type = attrs.get("releaseType") or "MANUAL"
                 return str(copyright_str), str(release_type)
         return self._default_copyright(year), "MANUAL"
+
+    def _missing_version_defaults(
+        self, ios_versions: list[dict[str, Any]], target: dict[str, Any]
+    ) -> dict[str, str]:
+        attrs = target.get("attributes") or {}
+        if not attrs.get("copyright"):
+            copyright_str, release_type = self._inherit_defaults(ios_versions)
+            return {"copyright": copyright_str, "releaseType": release_type}
+        if not attrs.get("releaseType"):
+            return {"releaseType": self._inherit_release_type(ios_versions)}
+        return {}
 
     def _default_copyright(self, year: int) -> str:
         if not self.copyright_holder:
@@ -1739,7 +1826,6 @@ class AppStoreConnectSync:
         app_id = self._resolve_app_id()
         ios_versions = self._list_ios_versions(app_id)
         has_live_version = self._has_live_ios_version(ios_versions)
-        copyright_str, release_type = self._inherit_defaults(ios_versions)
         existing, action = self._select_target_ios_version(
             ios_versions,
             version,
@@ -1748,6 +1834,7 @@ class AppStoreConnectSync:
         )
 
         if existing is None:
+            copyright_str, release_type = self._inherit_defaults(ios_versions)
             self._log(
                 f"[PLAN] CREATE IOS appStoreVersion {version} on app {app_id} "
                 f"(copyright={copyright_str!r}, releaseType={release_type!r})"
@@ -1755,17 +1842,23 @@ class AppStoreConnectSync:
         elif action == "retarget":
             old_version = (existing.get("attributes") or {}).get("versionString")
             kind = "editable" if has_live_version else "initial"
+            missing = self._missing_version_defaults(ios_versions, existing)
+            extra = "".join(f", {k}={v!r}" for k, v in missing.items())
             self._log(
                 f"[PLAN] UPDATE {kind} IOS appStoreVersion {old_version} -> {version} "
-                f"(id={existing['id']}, state={self._version_state(existing)}, "
-                f"copyright={copyright_str!r}, releaseType={release_type!r})"
+                f"(id={existing['id']}, state={self._version_state(existing)}{extra})"
             )
         else:
             state = self._version_state(existing)
-            fill = (
-                ""
+            missing = (
+                {}
                 if (existing.get("attributes") or {}).get("copyright")
-                else f", set copyright={copyright_str!r}, releaseType={release_type!r}"
+                else self._missing_version_defaults(ios_versions, existing)
+            )
+            fill = (
+                f", set {', '.join(f'{k}={v!r}' for k, v in missing.items())}"
+                if missing
+                else ""
             )
             self._log(
                 f"[PLAN] REUSE IOS appStoreVersion {version} (id={existing['id']}, state={state}{fill})"
@@ -1982,7 +2075,6 @@ class AppStoreConnectSync:
         app_id = self._resolve_app_id()
         ios_versions = self._list_ios_versions(app_id)
         has_live_version = self._has_live_ios_version(ios_versions)
-        copyright_str, release_type = self._inherit_defaults(ios_versions)
         target, action = self._select_target_ios_version(
             ios_versions,
             version,
@@ -1991,6 +2083,7 @@ class AppStoreConnectSync:
         )
 
         if target is None:
+            copyright_str, release_type = self._inherit_defaults(ios_versions)
             self._log(f"Creating IOS appStoreVersion {version} on app {app_id}...")
             target = self._post(
                 "/v1/appStoreVersions",
@@ -2015,26 +2108,27 @@ class AppStoreConnectSync:
             self._sleep(3.0)
         elif action == "retarget":
             old_version = (target.get("attributes") or {}).get("versionString")
+            patch_attrs: dict[str, Any] = {"versionString": version}
+            patch_attrs.update(self._missing_version_defaults(ios_versions, target))
+            extra = "".join(
+                f", {k}={v!r}" for k, v in patch_attrs.items() if k != "versionString"
+            )
             self._log(
                 f"Updating editable IOS appStoreVersion {old_version} -> {version} "
-                f"(id={target['id']}, copyright={copyright_str!r}, releaseType={release_type!r})..."
+                f"(id={target['id']}{extra})..."
             )
-            self._patch_version_attributes(
-                str(target["id"]),
-                {"versionString": version, "copyright": copyright_str, "releaseType": release_type},
-            )
+            self._patch_version_attributes(str(target["id"]), patch_attrs)
         else:
             state = self._version_state(target)
             self._log(f"Reusing IOS {version} (id={target['id']}, state={state})")
             # Apple's first editable version starts without a copyright, which review requires.
             if not (target.get("attributes") or {}).get("copyright"):
+                patch_attrs = self._missing_version_defaults(ios_versions, target)
+                summary = ", ".join(f"{k}={v!r}" for k, v in patch_attrs.items())
                 self._log(
-                    f"  PATCH IOS {version} ({target['id']}): setting "
-                    f"copyright={copyright_str!r}, releaseType={release_type!r}"
+                    f"  PATCH IOS {version} ({target['id']}): setting {summary}"
                 )
-                self._patch_version_attributes(
-                    str(target["id"]), {"copyright": copyright_str, "releaseType": release_type}
-                )
+                self._patch_version_attributes(str(target["id"]), patch_attrs)
 
         version_id = str(target["id"])
 
@@ -2362,9 +2456,13 @@ class GooglePlaySync:
         log: Callable[[str], None] = print,
         api_base_url: str = "https://androidpublisher.googleapis.com",
     ) -> None:
-        _require_https_url(api_base_url, context="Google Play API base URL")
+        _require_https_url(
+            api_base_url, context="Google Play API base URL", allow_query_or_fragment=False
+        )
         self.credentials = credentials
-        self.package_name = package_name
+        self.package_name = _validate_android_package(
+            package_name, context="GooglePlaySync package_name"
+        )
         self._transport = transport
         self._clock = clock
         self._sleep = sleep
@@ -2404,7 +2502,7 @@ class GooglePlaySync:
                 form_body,
                 30.0,
             )
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
+        except NETWORK_EXCEPTIONS as e:
             raise StoreSyncError(f"GoogleOAuth network error: {e}") from None
         if status != 200:
             raise StoreHttpError(
@@ -2452,7 +2550,7 @@ class GooglePlaySync:
             }
             try:
                 status, raw = self._transport(method, url, req_headers, body, timeout)
-            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
+            except NETWORK_EXCEPTIONS as e:
                 if method in IDEMPOTENT_METHODS and attempt < 4:
                     delay = float(2**attempt)
                     self._log(
@@ -2538,6 +2636,18 @@ class GooglePlaySync:
             raise StoreSyncError(f"Expected one draft with version code {version_code} on track {track}")
         return path, releases, matches[0]
 
+    @staticmethod
+    def _draft_release_notes(draft: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_notes = draft.get("releaseNotes")
+        if raw_notes is None:
+            return []
+        if not isinstance(raw_notes, list) or not all(
+            isinstance(entry, dict) and isinstance(entry.get("language"), str)
+            for entry in raw_notes
+        ):
+            raise StoreSyncError("GooglePlay draft release has malformed releaseNotes")
+        return raw_notes
+
     def _upload_image(
         self, edit_id: str, language: str, image_type: str, asset: StoreImageAsset
     ) -> None:
@@ -2572,7 +2682,7 @@ class GooglePlaySync:
                 if not version_code:
                     raise StoreSyncError("A Play track requires its draft version code")
                 path, releases, draft = self._draft_release(edit_id, play_track, version_code)
-                notes = {entry["language"]: entry for entry in draft.get("releaseNotes", [])}
+                notes = {entry["language"]: entry for entry in self._draft_release_notes(draft)}
                 for loc in bundle.google_play_locales:
                     notes[loc.locale] = {"language": loc.locale, "text": loc.release_notes}
                 draft["releaseNotes"] = list(notes.values())
@@ -2658,6 +2768,10 @@ class GooglePlaySync:
 
     def verify(self, bundle: StoreListingBundle, *, edit_id: str | None = None,
                play_track: str | None = None, version_code: str | None = None) -> None:
+        if edit_id is not None and (
+            not isinstance(edit_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", edit_id)
+        ):
+            raise StoreSyncError(f"Invalid Google Play edit ID: {edit_id!r}")
         created_here = edit_id is None
         if edit_id is None:
             edit_id = self._create_edit()
@@ -2667,7 +2781,10 @@ class GooglePlaySync:
                 if not version_code:
                     raise StoreSyncError("A Play track requires its draft version code")
                 _, _, draft = self._draft_release(edit_id, play_track, version_code)
-                notes = {n["language"]: n["text"] for n in draft.get("releaseNotes", [])}
+                notes = {
+                    n["language"]: n.get("text")
+                    for n in self._draft_release_notes(draft)
+                }
                 if any(notes.get(loc.locale) != loc.release_notes for loc in bundle.google_play_locales):
                     raise StoreSyncError(f"Release notes mismatch for draft {version_code} on {play_track}")
             for loc in bundle.google_play_locales:
@@ -2818,8 +2935,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if bool(args.play_track) != bool(args.play_version_code):
         parser.error("--play-track and --play-version-code must be supplied together")
-    if args.play_edit_id and (args.mode != "verify" or not re.fullmatch(r"[a-zA-Z0-9_-]+", args.play_edit_id)):
+    if args.play_edit_id is not None and (
+        args.mode != "verify" or not re.fullmatch(r"[A-Za-z0-9_-]+", args.play_edit_id)
+    ):
         parser.error("--play-edit-id requires verify mode and a valid edit ID")
+    if args.play_send_for_review and args.mode != "apply":
+        parser.error("--play-send-for-review requires apply mode")
     if args.play_commit and (args.mode != "apply" or args.play_send_for_review):
         parser.error("--play-commit requires apply mode and excludes --play-send-for-review")
     try:
@@ -2862,9 +2983,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         secrets_value = args.secrets_dir or os.environ.get("STORE_SECRETS_DIR")
-        if not secrets_value:
-            raise StoreSyncError("Pass --secrets-dir or set STORE_SECRETS_DIR")
-        secrets_dir = Path(secrets_value).expanduser()
+        secrets_dir = Path(secrets_value).expanduser() if secrets_value else None
 
         if args.store in ("all", "app-store"):
             assert config.ios_bundle_id is not None

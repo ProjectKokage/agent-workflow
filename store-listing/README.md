@@ -45,7 +45,7 @@ store-listing-sync --bundle-dir BUNDLE --store app-store --mode apply
 | `store/listing_rules.json` | The app's own rules (below); optional |
 | `BUNDLE/captions.json`, `BUNDLE/raw/{iphone,ipad,android}/{ja,en,zhs,zht}_<slot>.png` | Composition (`raw/iphone63/` is read when `raw/iphone/` is absent) |
 | `BUNDLE/listing_copy.md`, `BUNDLE/upload/` | Check and sync |
-| `--secrets-dir` or `$STORE_SECRETS_DIR` | App Store Connect `.p8` key with `asc_issuer_id.txt`; Google Play service account `.json` |
+| `--secrets-dir`, `$STORE_SECRETS_DIR`, or explicit `--asc-key` / `--play-service-account` | App Store Connect `.p8` key with `asc_issuer_id.txt` (or `--asc-key-id` / `--asc-issuer-id`); Google Play service account `.json` |
 
 The tool keeps the store rules: field limits, App Store keyword separators, image sizes and counts, and Apple names that Google Play listings
 must not use. Each app keeps its own rules in `store/listing_rules.json`:
@@ -58,6 +58,7 @@ must not use. Each app keeps its own rules in `store/listing_rules.json`:
   "copyrightHolder": "Example LLC",
   "retiredTerms": ["old product name"],
   "prohibitedPhrases": ["no analytics"],
+  "playForbiddenTerms": ["Silent mode"],
   "forbiddenPatterns": [
     {"label": "NUMERIC CREDIT AMOUNT", "regex": "\\b\\d+\\s*credits?\\b", "ignoreCase": true}
   ],
@@ -76,38 +77,50 @@ Every key except `schemaVersion` is optional, and unknown keys are refused.
 
 - **Locales.** `locales` defaults to all four. A Japanese-only app lists
   `["ja"]`, and only its Japanese sections and folders are checked.
+- **Play-only exclusions.** The tool refuses Apple names (`Apple`, `iPhone`,
+  `iPad`, `iPadOS`, `iOS`, `macOS`, `Mac`, `HomeKit`, `offer code`,
+  `オファーコード`, `VoiceOver`) in Google Play text. Put any app-specific
+  iOS-only terms (such as `"Silent mode"` or `"スマートホーム"`) in
+  `playForbiddenTerms`.
 - **URLs.** With `marketingPathPrefixes`, which must name every listed
-  locale, each locale's App Store marketing, privacy and support URLs are the
-  marketing origin, its path prefix, and `/`, `/privacy/` or `/support/`.
-  Without it, `urls.marketing`, `urls.privacy` and `urls.support` in
-  `common.json` are sent as they are for every locale. A missing value, or
-  one starting with `PENDING_`, is left unset. `--privacy-url` and
-  `--support-url` replace the privacy and support URLs in both cases. Every
-  URL must be plain HTTPS without user information.
+  locale, each locale's App Store marketing, privacy and support URLs are
+  derived from the marketing origin, its path prefix, and `/`, `/privacy/` or
+  `/support/` (`urls.privacy` and `urls.support` in `common.json` are not
+  used). Without `marketingPathPrefixes`, `urls.marketing`, `urls.privacy`
+  and `urls.support` in `common.json` are sent as they are for every locale,
+  and any missing value or value starting with `PENDING_` is left unset.
+  `--privacy-url` and `--support-url` replace the privacy and support URLs in
+  both cases. Every URL must be plain HTTPS without user information.
 - **Copyright.** A new App Store version copies the live version's
   copyright. Without one, the tool writes `YEAR HOLDER`, where the holder is
   `copyrightHolder`, else `distributingEntity` in `common.json`; with
-  neither it stops.
-- **Fonts.** Font paths are relative to the repository root. A font entry is
-  a path, or `{"path": "...", "index": 1}` for one face of a collection.
+  neither it stops (unless reusing or retargeting a version that already has
+  a copyright).
+- **Fonts.** Relative font paths are resolved from the repository root;
+  absolute paths are used as given. A font entry is a path, or
+  `{"path": "...", "index": 1}` for one face of a collection.
   `preferredFonts` (`ja`, `en`, `zhs`, `zht`) come before every other caption
   font. Then, on macOS, PingFang (Chinese) and Hiragino (others) come before
-  the app's `fonts`; on Linux, DejaVu, Liberation and Noto CJK come after
-  them. `CAPTION_FONT`, `CAPTION_FONT_<LOCALE>` and `WORDMARK_FONT`, with
-  optional `CAPTION_FONT_INDEX[_<LOCALE>]` and `WORDMARK_FONT_INDEX`,
-  override all of these, and composing stops if one does not load. When no
-  font is found, `store-listing-compose --allow-fallback-font` uses DejaVu
-  Sans or Pillow's built-in font instead of stopping.
-- **Layout.** `compose.screenshot` adjusts the framed screenshot, as
-  fractions of the canvas: `captionSize` (`phone`, `tablet`),
-  `captionWidth`, `captionTop`, `lineSpacing`, `shotGap`, `bottomMargin`,
-  `shotWidth`, `cornerRadius` (`phone`, `tablet`), `border`, plus
+  the app's `fonts` (`ja`, `en`, `zhs`, `zht`, `fallback`, `wordmark`); on
+  Linux, DejaVu, Liberation and Noto CJK come after them. `CAPTION_FONT`,
+  `CAPTION_FONT_<LOCALE>` and `WORDMARK_FONT`, paired with optional
+  `CAPTION_FONT_INDEX`, `CAPTION_FONT_INDEX_<LOCALE>` and
+  `WORDMARK_FONT_INDEX`, override all of these, and composing stops if one
+  does not load. When no font is found,
+  `store-listing-compose --allow-fallback-font` uses DejaVu Sans or Pillow's
+  built-in font instead of stopping.
+- **Layout.** `compose.screenshot` adjusts the framed screenshot:
+  `captionSize` (`phone`, `tablet`), `captionWidth`, `captionTop`, `shotGap`,
+  `bottomMargin`, `shotWidth` and `border` are fractions of the canvas;
+  `lineSpacing` is a fraction of the caption font size; `cornerRadius`
+  (`phone`, `tablet`) is a fraction of the resized capture width; plus
   `shadowAlpha` (0–255) and `centerShot` (centre the shot in the space below
-  the caption). `featureGraphicLayout` is `scene` (default: the icon and wordmark
-  beside the `featureSceneBox` crop of the first slot's iPad capture) or
-  `cards` (one or two tilted phone captures). `overviewLayout` is `grid` (default) or `rows` (one row
-  per device and locale). `colors` may also set `overviewBackground` and
-  `overviewLabel`.
+  the caption). `featureGraphicLayout` is `scene` (default: the icon and
+  wordmark beside the `featureSceneBox` crop of the first slot's iPad
+  capture) or `cards` (one or two tilted phone captures). `overviewLayout` is
+  `grid` (default: 4 columns of English iPhone captures from `iphone63-en`) or
+  `rows` (one row per device and locale; use `rows` when `en` is omitted).
+  `colors` may also set `overviewBackground` and `overviewLabel`.
 
 `captions.json` holds `slots` (unique file-name stems, in upload order) and
 `captions` (`{locale: {slot: [line, ...]}}`), and may hold `wordmarks`
@@ -123,6 +136,25 @@ accepts the locale-code forms, such as `App Store: Japanese (ja)` or
 ignored. A count header may carry a note after the count, such as
 `**Name** (6/30; shorter name)`. Text such as `<PUBLIC_URL>` or
 `PENDING_OWNER_PRICE` fails the check as an unresolved placeholder.
+
+## CLI options
+
+- **`store-listing-compose`:** `--bundle-dir DIR` (required),
+  `--captions PATH` (default `BUNDLE/captions.json`), `--icon PATH`
+  (overrides `compose.icon`), `--repo-root DIR` (default current directory),
+  `--allow-partial` (continue when some raw captures are missing),
+  `--allow-fallback-font`.
+- **`store-listing-sync`:** `--bundle-dir DIR` (required),
+  `--mode check|dry-run|apply|verify` (default `check`),
+  `--store all|app-store|google-play` (default `all`),
+  `--version X.Y.Z`, `--repo-root DIR`, `--update-counts` (rewrite `(N/LIMIT)`
+  counts in `listing_copy.md`),
+  `--secrets-dir DIR`, `--asc-key PATH`, `--asc-key-id ID`,
+  `--asc-issuer-id UUID|PATH`, `--play-service-account PATH`,
+  `--ios-bundle-id ID`, `--android-package ID`, `--marketing-origin URL`,
+  `--privacy-url URL`, `--support-url URL`, `--retarget-editable-version`,
+  `--play-track TRACK`, `--play-version-code BUILD`, `--play-edit-id ID`,
+  `--play-send-for-review`, `--play-commit`.
 
 ## Live runs
 

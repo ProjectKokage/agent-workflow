@@ -123,8 +123,12 @@ Run the offline check after every edit. `--update-counts` rewrites the counts:
 store-listing-sync --bundle-dir BUNDLE --update-counts
 ```
 
-The check enforces each field's limit, the app's retired terms, phrases and
-patterns, and the store rules. Some rules are easy to break:
+The check enforces each field's limit (App Store: Name 30, Subtitle 30,
+Keywords 100, Promotional text 170, Description 4000, What's New 4000; Google
+Play: App name 30, Short description 80, Full description 4000, Release notes
+500; supplementary emoji count as 2 UTF-16 code units), the app's retired
+terms, phrases and patterns, and the store rules. Some rules are easy to
+break:
 
 - **Keywords:** App Store keywords allow 100 characters, commas included.
   Separate them with ASCII commas and no spaces. Don't repeat words already
