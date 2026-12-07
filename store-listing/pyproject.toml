@@ -1,0 +1,16 @@
+[project]
+name = "store-listing"
+version = "0.1.0"
+description = "Check, compose and stage App Store and Google Play listings from a release bundle"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["pillow==13.0.0"]
+
+[project.scripts]
+store-listing-sync = "store_listing.sync_store_listing:main"
+store-listing-compose = "store_listing.compose_screenshots:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"

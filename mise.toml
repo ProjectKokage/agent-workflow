@@ -1,5 +1,6 @@
 [tools]
 lefthook = "2"
+uv = "0.13"
 
 [tasks."test:lefthook"]
 description = "Run guardrail mutation tests against templates/lefthook.yml"
@@ -9,6 +10,11 @@ run = "bash tests/test-lefthook.sh"
 description = "Run unit tests for templates/output-gate-stop.py"
 run = "python3 -B -m unittest discover -s tests -p 'test_*.py' -v"
 
+[tasks."test:store-listing"]
+description = "Run offline tests for the store-listing package"
+dir = "store-listing"
+run = "uv run --locked -q python -B -m unittest discover -s tests -p 'test_*.py' -v"
+
 [tasks.test]
-description = "Run all workflow guardrail and template tests"
-depends = ["test:lefthook", "test:output-gate"]
+description = "Run all workflow guardrail, template and package tests"
+depends = ["test:lefthook", "test:output-gate", "test:store-listing"]
