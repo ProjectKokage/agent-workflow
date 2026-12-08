@@ -42,6 +42,9 @@ does.
   over `確認・編集・削除`; `最初の設定ではオフ` over `初期状態ではオフ` or
   `デフォルトでオフ`.
 - Avoid translationese and tautology (`返事が返ってきます`).
+- Use `ローカル` / `ローカルAI` / `ローカルモデル` for on-device execution and
+  local storage rather than ambiguous `端末内` or `端末の中` (pair `ローカル`
+  with `クラウド`).
 - Use full-width `（…）` and `：` in prose and headings, `■` headings in the
   description and `・` bullets in release notes.
 
