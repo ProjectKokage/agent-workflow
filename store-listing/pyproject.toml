@@ -11,6 +11,7 @@ dependencies = ["pillow==13.0.0"]
 store-listing-sync = "store_listing.sync_store_listing:main"
 store-listing-compose = "store_listing.compose_screenshots:main"
 store-iap-sync = "store_listing.sync_iap:main"
+store-play-maintenance = "store_listing.play_maintenance:main"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

@@ -1,6 +1,6 @@
 # store-listing
 
-Three commands for App Store and Google Play listings and in-app purchases:
+Four commands for App Store and Google Play listings, in-app purchases, and maintenance:
 
 - `store-listing-compose` frames raw captures with captions and makes Google
   Play feature graphics, an `overview.png` contact sheet and upload ZIPs.
@@ -12,8 +12,11 @@ Three commands for App Store and Google Play listings and in-app purchases:
   territory availability, JPY base price schedules / regional prices, and
   Google Play purchase-option activation) through the App Store Connect and
   Google Play Developer APIs.
+- `store-play-maintenance` validates and runs targeted Google Play Console
+  maintenance (`details.contactEmail` sync from `store/metadata/common.json`
+  and pruning empty shell draft releases from tracks).
 
-All three run from an app repository's root and read that app's files. Writing
+All four run from an app repository's root and read that app's files. Writing
 guidance for the copy itself is the
 [`store-listing-writing`](../skills/store-listing-writing/SKILL.md) skill.
 
@@ -167,6 +170,12 @@ ignored. A count header may carry a note after the count, such as
   `--secrets-dir DIR`, `--asc-key PATH`, `--asc-key-id ID`,
   `--asc-issuer-id UUID|PATH`, `--asc-app-id ID`, `--play-service-account PATH`,
   `--play-pricing-source-package PKG`, `--exclude-territory CODE` (repeatable).
+- **`store-play-maintenance`:** `--repo-root DIR` (default `.`),
+  `--mode check|dry-run|apply|verify` (default `check`),
+  `--android-package ID`, `--sync-contact-email` or `--contact-email EMAIL`,
+  `--prune-empty-drafts TRACK` (repeatable), `--secrets-dir DIR`,
+  `--play-service-account PATH`, `--play-send-for-review`,
+  `--play-supersede-in-review`, `--play-commit`.
 
 ## Live runs
 
