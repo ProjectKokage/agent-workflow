@@ -131,7 +131,8 @@ class FakeAscServer:
         self.territories = ["JPN", "USA", "CAN", "DEU", "GBR"]
         self.next_id = 1
         self.iaps: dict[str, dict[str, Any]] = {}
-        self.locs: dict[str, dict[str, dict[str, Any]]] = {}
+        self.versions: dict[str, list[dict[str, Any]]] = {}  # iap_id -> [version_rec]
+        self.version_locs: dict[str, dict[str, dict[str, Any]]] = {}  # ver_id -> {loc_id: loc_rec}
         self.avail: dict[str, dict[str, Any]] = {}
         self.prices: dict[str, dict[str, Any]] = {}
         self.writes = 0
@@ -177,22 +178,82 @@ class FakeAscServer:
             req = json.loads(body.decode("utf-8"))["data"]
             iap_id = f"iap_{self.next_id}"
             self.next_id += 1
+            ver_id = f"ver_{self.next_id}"
+            self.next_id += 1
             attrs = dict(req["attributes"])
             attrs["state"] = "MISSING_METADATA"
             rec = {"type": "inAppPurchases", "id": iap_id, "attributes": attrs}
             self.iaps[iap_id] = rec
-            self.locs[iap_id] = {}
+            self.versions[iap_id] = [
+                {
+                    "type": "inAppPurchaseVersions",
+                    "id": ver_id,
+                    "attributes": {"version": 1, "state": "PREPARE_FOR_SUBMISSION"},
+                }
+            ]
+            self.version_locs[ver_id] = {}
             return ok({"data": rec}, 201)
 
-        if method == "GET" and path.startswith("/v2/inAppPurchases/") and path.endswith(
-            "/inAppPurchaseLocalizations"
-        ):
+        if method == "GET" and path.startswith("/v2/inAppPurchases/") and path.endswith("/versions"):
             iap_id = path.split("/")[3]
-            return ok({"data": list(self.locs.get(iap_id, {}).values())})
+            return ok({"data": list(self.versions.get(iap_id, []))})
 
-        if method == "POST" and path == "/v1/inAppPurchaseLocalizations":
+        if method == "POST" and path == "/v1/inAppPurchaseVersions":
             req = json.loads(body.decode("utf-8"))["data"]
-            iap_id = req["relationships"]["inAppPurchaseV2"]["data"]["id"]
+            iap_id = req["relationships"]["inAppPurchase"]["data"]["id"]
+            existing_vers = self.versions.setdefault(iap_id, [])
+            next_num = max(
+                (int((v.get("attributes") or {}).get("version") or 0) for v in existing_vers),
+                default=0,
+            ) + 1
+            ver_id = f"ver_{self.next_id}"
+            self.next_id += 1
+            ver_rec = {
+                "type": "inAppPurchaseVersions",
+                "id": ver_id,
+                "attributes": {"version": next_num, "state": "PREPARE_FOR_SUBMISSION"},
+            }
+            # Clone latest approved version's localizations with new IDs (mirrors Apple ASC).
+            cloned: dict[str, dict[str, Any]] = {}
+            approved_vers = [
+                v for v in existing_vers if (v.get("attributes") or {}).get("state") == "APPROVED"
+            ]
+            if approved_vers:
+                src_ver = max(
+                    approved_vers,
+                    key=lambda v: int((v.get("attributes") or {}).get("version") or 0),
+                )
+                for src_loc in self.version_locs.get(src_ver["id"], {}).values():
+                    new_loc_id = f"loc_{self.next_id}"
+                    self.next_id += 1
+                    cloned[new_loc_id] = {
+                        "type": "inAppPurchaseLocalizations",
+                        "id": new_loc_id,
+                        "attributes": dict(src_loc["attributes"]),
+                    }
+            existing_vers.append(ver_rec)
+            self.version_locs[ver_id] = cloned
+            return ok({"data": ver_rec}, 201)
+
+        if (
+            method == "GET"
+            and path.startswith("/v1/inAppPurchaseVersions/")
+            and path.endswith("/localizations")
+        ):
+            ver_id = path.split("/")[3]
+            return ok({"data": list(self.version_locs.get(ver_id, {}).values())})
+
+        if method == "POST" and path == "/v2/inAppPurchaseLocalizations":
+            req = json.loads(body.decode("utf-8"))["data"]
+            ver_id = req["relationships"]["version"]["data"]["id"]
+            owner_ver = next(
+                (v for vlist in self.versions.values() for v in vlist if v["id"] == ver_id),
+                None,
+            )
+            if owner_ver is None:
+                return 404, b'{"errors":[{"detail":"version not found"}]}'
+            if (owner_ver.get("attributes") or {}).get("state") == "APPROVED":
+                return 409, b'{"errors":[{"detail":"Cannot edit InAppPurchaseLocalization when it is in ACTIVE state"}]}'
             loc_id = f"loc_{self.next_id}"
             self.next_id += 1
             rec = {
@@ -200,14 +261,23 @@ class FakeAscServer:
                 "id": loc_id,
                 "attributes": dict(req["attributes"]),
             }
-            self.locs.setdefault(iap_id, {})[loc_id] = rec
+            self.version_locs.setdefault(ver_id, {})[loc_id] = rec
             return ok({"data": rec}, 201)
 
-        if method == "PATCH" and path.startswith("/v1/inAppPurchaseLocalizations/"):
+        if method == "PATCH" and path.startswith("/v2/inAppPurchaseLocalizations/"):
             loc_id = path.split("/")[3]
             req = json.loads(body.decode("utf-8"))["data"]
-            for loc_map in self.locs.values():
+            for ver_id, loc_map in self.version_locs.items():
                 if loc_id in loc_map:
+                    owner_ver = next(
+                        (v for vlist in self.versions.values() for v in vlist if v["id"] == ver_id),
+                        None,
+                    )
+                    if owner_ver and (owner_ver.get("attributes") or {}).get("state") == "APPROVED":
+                        return (
+                            409,
+                            b'{"errors":[{"detail":"Cannot edit InAppPurchaseLocalization when it is in ACTIVE state"}]}',
+                        )
                     loc_map[loc_id]["attributes"].update(req["attributes"])
                     return ok({"data": loc_map[loc_id]})
             return 404, b'{"errors":[{"detail":"not found"}]}'
@@ -370,6 +440,9 @@ class FakeGooglePlayServer:
         self.forbid_convert_on_target = forbid_convert_on_target
         self.products: dict[str, dict[str, Any]] = {}
         self.writes = 0
+        self.convert_calls = 0
+        self.batch_activate_calls = 0
+        self.patch_update_masks: list[str] = []
 
     def transport(
         self,
@@ -387,6 +460,7 @@ class FakeGooglePlayServer:
             return 200, json.dumps({"access_token": "gp-fake-token", "expires_in": 3600}).encode("utf-8")
 
         if method == "POST" and path.endswith("/pricing:convertRegionPrices"):
+            self.convert_calls += 1
             pkg = path.split("/")[4]
             if self.forbid_convert_on_target and pkg == self.package_name:
                 return 403, b'{"error":{"code":403,"message":"The caller does not have permission"}}'
@@ -418,10 +492,20 @@ class FakeGooglePlayServer:
         if method == "PATCH" and path.startswith(prefix):
             pid = urllib.parse.unquote(path[len(prefix) :])
             qs = urllib.parse.parse_qs(parsed.query)
-            assert qs.get("allowMissing") == ["true"]
+            mask = (qs.get("updateMask") or [""])[0]
+            self.patch_update_masks.append(mask)
             assert qs.get("regionsVersion.version") == ["2026/01"]
             doc = json.loads(body.decode("utf-8"))
             assert "regionsVersion" not in doc, "regionsVersion is output-only"
+            if mask == "listings":
+                assert pid in self.products, "listings-only PATCH requires existing product"
+                assert "purchaseOptions" not in doc, "listings-only PATCH must not send purchaseOptions"
+                updated_prod = dict(self.products[pid])
+                updated_prod["listings"] = doc["listings"]
+                self.products[pid] = updated_prod
+                return 200, json.dumps(updated_prod).encode("utf-8")
+            assert mask == "listings,purchaseOptions"
+            assert qs.get("allowMissing") == ["true"]
             # Preserve existing purchaseOption states by ID; new ones start DRAFT.
             prev_states: dict[str, str] = {}
             if pid in self.products:
@@ -430,12 +514,15 @@ class FakeGooglePlayServer:
                         prev_states[prev_po["purchaseOptionId"]] = prev_po.get("state", "DRAFT")
             for po in doc["purchaseOptions"]:
                 po["state"] = prev_states.get(po["purchaseOptionId"], "DRAFT")
-            self.products[pid] = doc
-            return 200, json.dumps(doc).encode("utf-8")
+            stored = dict(doc)
+            stored["regionsVersion"] = {"version": qs["regionsVersion.version"][0]}
+            self.products[pid] = stored
+            return 200, json.dumps(stored).encode("utf-8")
 
         if method == "POST" and path == (
             f"/androidpublisher/v3/applications/{self.package_name}/oneTimeProducts/-/purchaseOptions:batchUpdateStates"
         ):
+            self.batch_activate_calls += 1
             doc = json.loads(body.decode("utf-8"))
             updated = []
             for req in doc["requests"]:
@@ -515,7 +602,8 @@ class TestAppStoreIapSync(unittest.TestCase):
                 self.assertTrue(syncer.sync(catalog, mode="apply"))
                 self.assertEqual(len(server.iaps), 4)
                 for iap_id in server.iaps:
-                    self.assertEqual(len(server.locs[iap_id]), 4)
+                    ver_id = server.versions[iap_id][0]["id"]
+                    self.assertEqual(len(server.version_locs[ver_id]), 4)
                     self.assertEqual(
                         server.avail[iap_id]["territories"], sorted(server.territories)
                     )
@@ -529,10 +617,11 @@ class TestAppStoreIapSync(unittest.TestCase):
                 self.assertTrue(syncer.sync(catalog, mode="apply"))
                 self.assertEqual(server.writes, writes_after_apply)
 
-                # Drift in a localization is detected and patched cleanly.
+                # Drift in a localization on editable version is detected and patched cleanly.
                 first_iap = next(iter(server.iaps))
-                first_loc = next(iter(server.locs[first_iap]))
-                server.locs[first_iap][first_loc]["attributes"]["description"] = "Stale copy"
+                first_ver = server.versions[first_iap][0]["id"]
+                first_loc = next(iter(server.version_locs[first_ver]))
+                server.version_locs[first_ver][first_loc]["attributes"]["description"] = "Stale copy"
                 self.assertFalse(syncer.sync(catalog, mode="verify"))
                 self.assertTrue(syncer.sync(catalog, mode="apply"))
                 self.assertEqual(server.writes, writes_after_apply + 1)
@@ -543,6 +632,68 @@ class TestAppStoreIapSync(unittest.TestCase):
                 with self.assertRaises(ssl.StoreSyncError):
                     syncer.sync(catalog, mode="apply")
                 self.assertEqual(server.writes, before)
+
+    def test_approved_iap_creates_draft_version_and_review_locked_blocks_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            catalog = siap.load_iap_catalog(write_repo(Path(td), sample_common_json()))
+            server = FakeAscServer()
+            creds = ssl.AppStoreCredentials(
+                key_path=Path("/tmp/fake.p8"),
+                key_id="1234567890",
+                issuer_id="00000000-0000-0000-0000-000000000000",
+            )
+            with mock.patch.object(ssl, "sign_es256_jwt", return_value="fake-jwt"):
+                syncer = siap.AppStoreIapSync(
+                    credentials=creds,
+                    ios_bundle_id=catalog.ios_bundle_id,
+                    transport=server.transport,
+                    log=lambda _: None,
+                )
+                self.assertTrue(syncer.sync(catalog, mode="apply"))
+
+                # Simulate live APPROVED version 1 with only a stale 'ja' localization.
+                first_iap = next(iter(server.iaps))
+                v1 = server.versions[first_iap][0]
+                v1["attributes"]["state"] = "APPROVED"
+                server.iaps[first_iap]["attributes"]["state"] = "APPROVED"
+                v1_id = v1["id"]
+                ja_entry = next(
+                    (lid, rec)
+                    for lid, rec in server.version_locs[v1_id].items()
+                    if rec["attributes"]["locale"] == "ja"
+                )
+                ja_entry[1]["attributes"]["name"] = "言の葉 - 旧"
+                server.version_locs[v1_id] = {ja_entry[0]: ja_entry[1]}
+
+                # Dry-run succeeds with 0 writes; apply creates version 2 without altering v1.
+                writes_before = server.writes
+                self.assertTrue(syncer.sync(catalog, mode="dry-run"))
+                self.assertEqual(server.writes, writes_before)
+
+                self.assertTrue(syncer.sync(catalog, mode="apply"))
+                self.assertEqual(len(server.versions[first_iap]), 2)
+                self.assertEqual(server.versions[first_iap][0]["attributes"]["state"], "APPROVED")
+                self.assertEqual(
+                    server.version_locs[v1_id][ja_entry[0]]["attributes"]["name"],
+                    "言の葉 - 旧",
+                )
+                v2 = server.versions[first_iap][1]
+                self.assertEqual(v2["attributes"]["version"], 2)
+                self.assertEqual(v2["attributes"]["state"], "PREPARE_FOR_SUBMISSION")
+                self.assertEqual(len(server.version_locs[v2["id"]]), 4)
+                self.assertTrue(syncer.sync(catalog, mode="verify"))
+
+                # WAITING_FOR_REVIEW version with localization drift blocks apply cleanly.
+                second_iap = list(server.iaps)[1]
+                sv1 = server.versions[second_iap][0]
+                sv1["attributes"]["state"] = "WAITING_FOR_REVIEW"
+                sv1_loc = next(iter(server.version_locs[sv1["id"]].values()))
+                sv1_loc["attributes"]["description"] = "Locked in review"
+                writes_locked = server.writes
+                self.assertFalse(syncer.sync(catalog, mode="dry-run"))
+                with self.assertRaises(ssl.StoreSyncError):
+                    syncer.sync(catalog, mode="apply")
+                self.assertEqual(server.writes, writes_locked)
 
     def test_explicit_asc_app_id_skips_apps_lookup_and_validates_format(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -640,15 +791,60 @@ class TestGooglePlayIapSync(unittest.TestCase):
                 )
                 # Verify stays green when extra listings/options exist.
                 self.assertTrue(syncer.sync(catalog, mode="verify"))
-                # Trigger a listing update and confirm ko-KR and promo survive.
+                # Trigger a listing update and confirm ko-KR and promo survive,
+                # using updateMask=listings without re-converting prices or re-activating.
                 for item in server.products[first_pid]["listings"]:
                     if item["languageCode"] == "en-US":
                         item["description"] = "Stale EN"
+                converts_before = server.convert_calls
+                activates_before = server.batch_activate_calls
+                self.assertTrue(syncer.sync(catalog, mode="dry-run"))
+                self.assertEqual(server.convert_calls, converts_before)
                 self.assertTrue(syncer.sync(catalog, mode="apply"))
+                self.assertEqual(server.convert_calls, converts_before)
+                self.assertEqual(server.batch_activate_calls, activates_before)
+                self.assertEqual(server.patch_update_masks[-1], "listings")
                 langs = {item["languageCode"] for item in server.products[first_pid]["listings"]}
                 po_ids = {po["purchaseOptionId"] for po in server.products[first_pid]["purchaseOptions"]}
                 self.assertIn("ko-KR", langs)
                 self.assertIn("promo", po_ids)
+
+    def test_listings_only_patch_skips_price_conversion_and_preserves_active_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            catalog = siap.load_iap_catalog(write_repo(Path(td), sample_common_json()))
+            server = FakeGooglePlayServer()
+            creds = ssl.GooglePlayCredentials(
+                service_account_path=Path("/tmp/fake-sa.json"),
+                client_email="test@example.iam.gserviceaccount.com",
+                private_key_pem="FAKE-KEY",
+                token_uri="https://oauth2.googleapis.com/token",
+            )
+            with mock.patch.object(ssl, "sign_rs256_jwt", return_value="fake-rs256"):
+                syncer = siap.GooglePlayIapSync(
+                    credentials=creds,
+                    package_name=catalog.android_package,
+                    transport=server.transport,
+                    log=lambda _: None,
+                )
+                self.assertTrue(syncer.sync(catalog, mode="apply"))
+                # Snapshot live purchaseOptions and simulate stale Japanese title only.
+                pid = catalog.products[0].product_id
+                original_pos = json.loads(json.dumps(server.products[pid]["purchaseOptions"]))
+                server.products[pid]["listings"] = [
+                    {"languageCode": "ja-JP", "title": "Leaf Mini", "description": "Old JA"}
+                ]
+                converts_before = server.convert_calls
+                activates_before = server.batch_activate_calls
+                writes_before = server.writes
+
+                self.assertFalse(syncer.sync(catalog, mode="verify"))
+                self.assertTrue(syncer.sync(catalog, mode="apply"))
+                self.assertEqual(server.convert_calls, converts_before)
+                self.assertEqual(server.batch_activate_calls, activates_before)
+                self.assertEqual(server.writes, writes_before + 1)
+                self.assertEqual(server.patch_update_masks[-1], "listings")
+                self.assertEqual(server.products[pid]["purchaseOptions"], original_pos)
+                self.assertTrue(syncer.sync(catalog, mode="verify"))
 
     def test_cli_check_mode_and_exclude_territory_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:

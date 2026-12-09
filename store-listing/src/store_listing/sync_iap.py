@@ -38,6 +38,15 @@ from store_listing.sync_store_listing import (
 ASC_IAP_DISPLAY_NAME_LIMIT = 30
 ASC_IAP_DESCRIPTION_LIMIT = 45
 ASC_IAP_REFERENCE_NAME_LIMIT = 64
+ASC_IAP_EDITABLE_VERSION_STATES = frozenset(
+    {
+        "PREPARE_FOR_SUBMISSION",
+        "MISSING_METADATA",
+        "DEVELOPER_REJECTED",
+        "REJECTED",
+        "METADATA_REJECTED",
+    }
+)
 PLAY_IAP_TITLE_LIMIT = 55
 PLAY_IAP_DESCRIPTION_LIMIT = 200
 
@@ -259,11 +268,41 @@ class AscIapState:
     reference_name: str
     iap_type: str
     state: str
+    inspected_version_id: str | None
+    inspected_version_state: str | None
+    editable_version_id: str | None
     localizations: dict[str, tuple[str, str, str]]  # locale -> (loc_id, name, description)
     available_in_new_territories: bool | None
     available_territories: frozenset[str] | None
     base_territory: str | None
     manual_jpy_price: str | None
+
+
+def _select_iap_version(
+    versions: list[dict[str, Any]],
+) -> tuple[str | None, str | None, str | None]:
+    """Select (inspected_version_id, inspected_version_state, editable_version_id)."""
+    parsed: list[tuple[int, str, str]] = []
+    for item in versions:
+        ver_id = item.get("id")
+        if not isinstance(ver_id, str) or not ver_id.strip():
+            continue
+        attrs = item.get("attributes") or {}
+        raw_num = attrs.get("version")
+        try:
+            ver_num = int(raw_num) if raw_num is not None and not isinstance(raw_num, bool) else 0
+        except (TypeError, ValueError):
+            ver_num = 0
+        state = str(attrs.get("state") or "")
+        parsed.append((ver_num, ver_id, state))
+    if not parsed:
+        return None, None, None
+    parsed.sort(key=lambda entry: entry[0], reverse=True)
+    for _, ver_id, state in parsed:
+        if state in ASC_IAP_EDITABLE_VERSION_STATES:
+            return ver_id, state, ver_id
+    _, ver_id, state = parsed[0]
+    return ver_id, state, None
 
 
 class AppStoreIapSync:
@@ -336,6 +375,44 @@ class AppStoreIapSync:
             raise StoreSyncError("JPN territory cannot be excluded when basePricingCurrency is JPY")
         return target
 
+    def _list_version_localizations(self, version_id: str) -> dict[str, tuple[str, str, str]]:
+        q_ver = urllib.parse.quote(version_id, safe="")
+        locs: dict[str, tuple[str, str, str]] = {}
+        for loc in self._asc._get_all_data(
+            f"/v1/inAppPurchaseVersions/{q_ver}/localizations?limit=50"
+        ):
+            la = loc.get("attributes") or {}
+            locale_code = la.get("locale")
+            loc_id = loc.get("id")
+            if isinstance(locale_code, str) and isinstance(loc_id, str):
+                locs[locale_code] = (
+                    loc_id,
+                    str(la.get("name") or ""),
+                    str(la.get("description") or ""),
+                )
+        return locs
+
+    def _create_iap_version(self, iap_id: str) -> str:
+        created = self._asc._post(
+            "/v1/inAppPurchaseVersions",
+            {
+                "data": {
+                    "type": "inAppPurchaseVersions",
+                    "relationships": {
+                        "inAppPurchase": {
+                            "data": {"type": "inAppPurchases", "id": iap_id}
+                        }
+                    },
+                }
+            },
+        )
+        ver_id = str((created.get("data") or {}).get("id") or "")
+        if not ver_id:
+            raise StoreSyncError(
+                f"ASC POST /v1/inAppPurchaseVersions returned empty id for IAP {iap_id}"
+            )
+        return ver_id
+
     def _inspect_existing(self, app_id: str, wanted_ids: set[str]) -> tuple[dict[str, AscIapState], list[str]]:
         q_app = urllib.parse.quote(app_id, safe="")
         raw_iaps = self._asc._get_all_data(f"/v1/apps/{q_app}/inAppPurchasesV2?limit=50")
@@ -360,19 +437,13 @@ class AppStoreIapSync:
                 continue
             q_iap = urllib.parse.quote(iap_id, safe="")
 
-            locs: dict[str, tuple[str, str, str]] = {}
-            for loc in self._asc._get_all_data(
-                f"/v2/inAppPurchases/{q_iap}/inAppPurchaseLocalizations?limit=50"
-            ):
-                la = loc.get("attributes") or {}
-                locale_code = la.get("locale")
-                loc_id = loc.get("id")
-                if isinstance(locale_code, str) and isinstance(loc_id, str):
-                    locs[locale_code] = (
-                        loc_id,
-                        str(la.get("name") or ""),
-                        str(la.get("description") or ""),
-                    )
+            versions = self._asc._get_all_data(f"/v2/inAppPurchases/{q_iap}/versions?limit=50")
+            inspected_ver_id, inspected_ver_state, editable_ver_id = _select_iap_version(versions)
+            locs = (
+                self._list_version_localizations(inspected_ver_id)
+                if inspected_ver_id is not None
+                else {}
+            )
 
             avail_new: bool | None = None
             avail_terrs: frozenset[str] | None = None
@@ -450,6 +521,9 @@ class AppStoreIapSync:
                 reference_name=str(attrs.get("name") or ""),
                 iap_type=str(attrs.get("inAppPurchaseType") or ""),
                 state=str(attrs.get("state") or ""),
+                inspected_version_id=inspected_ver_id,
+                inspected_version_state=inspected_ver_state,
+                editable_version_id=editable_ver_id,
                 localizations=locs,
                 available_in_new_territories=avail_new,
                 available_territories=avail_terrs,
@@ -489,6 +563,7 @@ class AppStoreIapSync:
                     {
                         "spec": spec,
                         "create_iap": True,
+                        "create_version": False,
                         "create_locs": list(spec.locales),
                         "update_locs": [],
                         "set_availability": True,
@@ -514,6 +589,18 @@ class AppStoreIapSync:
                     if cur_name != loc.display_name or cur_desc != loc.description:
                         update_locs.append((loc_id, loc))
 
+            create_version = False
+            if create_locs or update_locs:
+                if cur.editable_version_id is not None:
+                    create_version = False
+                elif cur.inspected_version_state in (None, "APPROVED"):
+                    create_version = True
+                else:
+                    mismatches.append(
+                        f"ASC IAP {cur.iap_id} ({spec.product_id}) version is locked in state={cur.inspected_version_state!r}"
+                    )
+                    continue
+
             avail_matches = (
                 cur.available_in_new_territories is True
                 and cur.available_territories == target_territories
@@ -528,6 +615,7 @@ class AppStoreIapSync:
                         "spec": spec,
                         "existing": cur,
                         "create_iap": False,
+                        "create_version": create_version,
                         "create_locs": create_locs,
                         "update_locs": update_locs,
                         "set_availability": not avail_matches,
@@ -568,6 +656,8 @@ class AppStoreIapSync:
             parts: list[str] = []
             if act["create_iap"]:
                 parts.append("create IAP")
+            if act["create_version"]:
+                parts.append("create draft version")
             if act["create_locs"]:
                 parts.append(f"create {len(act['create_locs'])} loc(s)")
             if act["update_locs"]:
@@ -607,6 +697,10 @@ class AppStoreIapSync:
 
         for act in plan["actions"]:
             spec = act["spec"]
+            create_locs: list[IapLocaleCopy] = list(act["create_locs"])
+            update_locs: list[tuple[str, IapLocaleCopy]] = list(act["update_locs"])
+            target_ver_id: str | None = None
+
             if act["create_iap"]:
                 created = self._asc._post(
                     "/v2/inAppPurchases",
@@ -629,12 +723,42 @@ class AppStoreIapSync:
                 if not iap_id:
                     raise StoreSyncError(f"ASC POST /v2/inAppPurchases returned empty id for {spec.product_id}")
                 self._log(f"  [applied] Created IAP {spec.product_id} -> id={iap_id}")
+                q_new_iap = urllib.parse.quote(iap_id, safe="")
+                new_versions = self._asc._get_all_data(
+                    f"/v2/inAppPurchases/{q_new_iap}/versions?limit=50"
+                )
+                _, _, target_ver_id = _select_iap_version(new_versions)
+                if target_ver_id is None:
+                    target_ver_id = self._create_iap_version(iap_id)
             else:
                 iap_id = act["existing"].iap_id
+                if act["create_version"]:
+                    target_ver_id = self._create_iap_version(iap_id)
+                    self._log(
+                        f"  [applied] Created draft IAP version for {spec.product_id} -> id={target_ver_id}"
+                    )
+                    cloned_locs = self._list_version_localizations(target_ver_id)
+                    create_locs = []
+                    update_locs = []
+                    for loc in spec.locales:
+                        existing_loc = cloned_locs.get(loc.apple_locale)
+                        if existing_loc is None:
+                            create_locs.append(loc)
+                        else:
+                            loc_id, cur_name, cur_desc = existing_loc
+                            if cur_name != loc.display_name or cur_desc != loc.description:
+                                update_locs.append((loc_id, loc))
+                elif create_locs or update_locs:
+                    target_ver_id = act["existing"].editable_version_id
 
-            for loc in act["create_locs"]:
+            if (create_locs or update_locs) and target_ver_id is None:
+                raise StoreSyncError(
+                    f"ASC IAP {iap_id} ({spec.product_id}) has no editable inAppPurchaseVersion"
+                )
+
+            for loc in create_locs:
                 self._asc._post(
-                    "/v1/inAppPurchaseLocalizations",
+                    "/v2/inAppPurchaseLocalizations",
                     {
                         "data": {
                             "type": "inAppPurchaseLocalizations",
@@ -644,17 +768,20 @@ class AppStoreIapSync:
                                 "description": loc.description,
                             },
                             "relationships": {
-                                "inAppPurchaseV2": {
-                                    "data": {"type": "inAppPurchases", "id": iap_id}
+                                "version": {
+                                    "data": {
+                                        "type": "inAppPurchaseVersions",
+                                        "id": target_ver_id,
+                                    }
                                 }
                             },
                         }
                     },
                 )
-            for loc_id, loc in act["update_locs"]:
+            for loc_id, loc in update_locs:
                 q_loc = urllib.parse.quote(loc_id, safe="")
                 self._asc._patch(
-                    f"/v1/inAppPurchaseLocalizations/{q_loc}",
+                    f"/v2/inAppPurchaseLocalizations/{q_loc}",
                     {
                         "data": {
                             "type": "inAppPurchaseLocalizations",
@@ -666,10 +793,10 @@ class AppStoreIapSync:
                         }
                     },
                 )
-            if act["create_locs"] or act["update_locs"]:
+            if create_locs or update_locs:
                 self._log(
                     f"  [applied] Synced localizations for {spec.product_id} "
-                    f"(+{len(act['create_locs'])} / ~{len(act['update_locs'])})"
+                    f"(+{len(create_locs)} / ~{len(update_locs)})"
                 )
 
             if act["set_availability"]:
@@ -925,12 +1052,13 @@ class GooglePlayIapSync:
 
     def _inspect_product_diff(
         self, spec: IapProductSpec, existing: dict[str, Any] | None
-    ) -> tuple[bool, bool, list[str]]:
-        """Returns (needs_patch, needs_activate, reasons)."""
+    ) -> tuple[bool, bool, bool, list[str]]:
+        """Returns (needs_listings_patch, needs_po_patch, needs_activate, reasons)."""
         if existing is None:
-            return True, True, ["missing product"]
+            return True, True, True, ["missing product"]
 
-        reasons: list[str] = []
+        listing_reasons: list[str] = []
+        po_reasons: list[str] = []
         desired_by_lang = {item["languageCode"]: item for item in self._desired_listings(spec)}
         cur_by_lang: dict[str, dict[str, str]] = {}
         for item in existing.get("listings") or []:
@@ -942,7 +1070,7 @@ class GooglePlayIapSync:
                 }
         for lang, wanted_listing in sorted(desired_by_lang.items()):
             if cur_by_lang.get(lang) != wanted_listing:
-                reasons.append(f"listing {lang} differs")
+                listing_reasons.append(f"listing {lang} differs")
 
         all_pos = [po for po in (existing.get("purchaseOptions") or []) if isinstance(po, dict)]
         for other_po in all_pos:
@@ -957,13 +1085,13 @@ class GooglePlayIapSync:
 
         pos = [po for po in all_pos if po.get("purchaseOptionId") == PLAY_PURCHASE_OPTION_ID]
         if len(pos) != 1:
-            reasons.append(f"missing {PLAY_PURCHASE_OPTION_ID!r} purchase option")
-            return True, True, reasons
+            po_reasons.append(f"missing {PLAY_PURCHASE_OPTION_ID!r} purchase option")
+            return bool(listing_reasons), True, True, [*listing_reasons, *po_reasons]
 
         po = pos[0]
         buy_opt = po.get("buyOption") or {}
         if buy_opt.get("legacyCompatible") is not True:
-            reasons.append("buyOption.legacyCompatible != true")
+            po_reasons.append("buyOption.legacyCompatible != true")
 
         jp_cfgs = [
             cfg
@@ -975,21 +1103,21 @@ class GooglePlayIapSync:
             or jp_cfgs[0].get("availability") != "AVAILABLE"
             or not _money_units_equal(jp_cfgs[0].get("price"), "JPY", spec.base_price_jpy)
         ):
-            reasons.append(f"JP price != JPY {spec.base_price_jpy}")
+            po_reasons.append(f"JP price != JPY {spec.base_price_jpy}")
 
         tax = po.get("taxAndComplianceSettings") or {}
         if tax.get("withdrawalRightType") != PLAY_WITHDRAWAL_RIGHT:
-            reasons.append("taxAndComplianceSettings differs")
+            po_reasons.append("taxAndComplianceSettings differs")
 
         new_reg = po.get("newRegionsConfig") or {}
         if new_reg.get("availability") != "AVAILABLE":
-            reasons.append("newRegionsConfig not AVAILABLE")
+            po_reasons.append("newRegionsConfig not AVAILABLE")
 
-        needs_patch = bool(reasons)
+        reasons = [*listing_reasons, *po_reasons]
         needs_activate = po.get("state") != "ACTIVE"
         if needs_activate:
             reasons.append(f"purchaseOption state={po.get('state')!r} (expected 'ACTIVE')")
-        return needs_patch, needs_activate, reasons
+        return bool(listing_reasons), bool(po_reasons), needs_activate, reasons
 
     def _merged_listings(
         self, spec: IapProductSpec, existing: dict[str, Any] | None
@@ -1026,11 +1154,13 @@ class GooglePlayIapSync:
             f"existing_in_store={len(existing)}"
         )
 
-        patch_specs: list[IapProductSpec] = []
+        patch_items: list[tuple[IapProductSpec, bool, bool]] = []
         activate_specs: list[IapProductSpec] = []
         for spec in catalog.products:
             cur = existing.get(spec.product_id)
-            needs_patch, needs_activate, reasons = self._inspect_product_diff(spec, cur)
+            needs_listings, needs_po, needs_activate, reasons = self._inspect_product_diff(
+                spec, cur
+            )
             if not reasons:
                 self._log(
                     f"  = {spec.product_id}: ACTIVE, JP=JPY {spec.base_price_jpy}, "
@@ -1038,21 +1168,22 @@ class GooglePlayIapSync:
                 )
             else:
                 self._log(f"  -> {spec.product_id}: {', '.join(reasons)}")
-            if needs_patch:
-                patch_specs.append(spec)
+            if needs_listings or needs_po:
+                patch_items.append((spec, needs_listings, needs_po))
             if needs_activate:
                 activate_specs.append(spec)
 
-        in_sync = not patch_specs and not activate_specs
+        in_sync = not patch_items and not activate_specs
         if mode == "verify":
             self._log(f"[google-play] Status: {'in sync' if in_sync else 'out of sync'}")
             return in_sync
 
         if mode == "dry-run":
-            if patch_specs:
+            po_specs = [spec for spec, _, needs_po in patch_items if needs_po]
+            if po_specs:
                 # Validate regional pricing conversion read-only during dry run.
                 seen_prices: set[int] = set()
-                for spec in patch_specs:
+                for spec in po_specs:
                     if spec.base_price_jpy not in seen_prices:
                         ver, cfgs, _ = self._convert_region_prices(spec.base_price_jpy)
                         self._log(
@@ -1073,41 +1204,69 @@ class GooglePlayIapSync:
             return True
 
         price_cache: dict[int, tuple[str, list[dict[str, Any]], dict[str, Any]]] = {}
-        for spec in patch_specs:
-            if spec.base_price_jpy not in price_cache:
-                price_cache[spec.base_price_jpy] = self._convert_region_prices(spec.base_price_jpy)
-            region_version, regional_configs, new_regions_config = price_cache[spec.base_price_jpy]
+        for spec, needs_listings, needs_po in patch_items:
             cur_product = existing.get(spec.product_id)
-            standard_po = {
-                "purchaseOptionId": PLAY_PURCHASE_OPTION_ID,
-                "buyOption": {"legacyCompatible": True},
-                "regionalPricingAndAvailabilityConfigs": regional_configs,
-                "newRegionsConfig": new_regions_config,
-                "taxAndComplianceSettings": {
-                    "withdrawalRightType": PLAY_WITHDRAWAL_RIGHT
-                },
-            }
-            body = {
-                "packageName": self._package_name,
-                "productId": spec.product_id,
-                "listings": self._merged_listings(spec, cur_product),
-                "purchaseOptions": self._merged_purchase_options(cur_product, standard_po),
-            }
             encoded_pid = urllib.parse.quote(spec.product_id, safe="")
-            encoded_ver = urllib.parse.quote(region_version, safe="")
-            self._gp._json_request(
-                "PATCH",
-                (
-                    f"/androidpublisher/v3/applications/{self._package_name}/onetimeproducts/{encoded_pid}"
-                    f"?allowMissing=true&regionsVersion.version={encoded_ver}"
-                    f"&updateMask=listings,purchaseOptions&latencyTolerance={PLAY_LATENCY_TOLERANCE}"
-                ),
-                payload=body,
-            )
-            self._log(
-                f"  [applied] Patched one-time product {spec.product_id} "
-                f"(JPY {spec.base_price_jpy}, {len(regional_configs)} regions)"
-            )
+            if needs_po:
+                if spec.base_price_jpy not in price_cache:
+                    price_cache[spec.base_price_jpy] = self._convert_region_prices(
+                        spec.base_price_jpy
+                    )
+                region_version, regional_configs, new_regions_config = price_cache[
+                    spec.base_price_jpy
+                ]
+                standard_po = {
+                    "purchaseOptionId": PLAY_PURCHASE_OPTION_ID,
+                    "buyOption": {"legacyCompatible": True},
+                    "regionalPricingAndAvailabilityConfigs": regional_configs,
+                    "newRegionsConfig": new_regions_config,
+                    "taxAndComplianceSettings": {
+                        "withdrawalRightType": PLAY_WITHDRAWAL_RIGHT
+                    },
+                }
+                body = {
+                    "packageName": self._package_name,
+                    "productId": spec.product_id,
+                    "listings": self._merged_listings(spec, cur_product),
+                    "purchaseOptions": self._merged_purchase_options(cur_product, standard_po),
+                }
+                encoded_ver = urllib.parse.quote(region_version, safe="")
+                self._gp._json_request(
+                    "PATCH",
+                    (
+                        f"/androidpublisher/v3/applications/{self._package_name}/onetimeproducts/{encoded_pid}"
+                        f"?allowMissing=true&regionsVersion.version={encoded_ver}"
+                        f"&updateMask=listings,purchaseOptions&latencyTolerance={PLAY_LATENCY_TOLERANCE}"
+                    ),
+                    payload=body,
+                )
+                self._log(
+                    f"  [applied] Patched one-time product {spec.product_id} "
+                    f"(JPY {spec.base_price_jpy}, {len(regional_configs)} regions)"
+                )
+            elif needs_listings and cur_product is not None:
+                body = {
+                    "packageName": self._package_name,
+                    "productId": spec.product_id,
+                    "listings": self._merged_listings(spec, cur_product),
+                }
+                query = f"updateMask=listings&latencyTolerance={PLAY_LATENCY_TOLERANCE}"
+                cur_ver = (cur_product.get("regionsVersion") or {}).get("version")
+                if isinstance(cur_ver, str) and cur_ver.strip():
+                    encoded_ver = urllib.parse.quote(cur_ver.strip(), safe="")
+                    query += f"&regionsVersion.version={encoded_ver}"
+                self._gp._json_request(
+                    "PATCH",
+                    (
+                        f"/androidpublisher/v3/applications/{self._package_name}/onetimeproducts/{encoded_pid}"
+                        f"?{query}"
+                    ),
+                    payload=body,
+                )
+                self._log(
+                    f"  [applied] Updated listings for one-time product {spec.product_id} "
+                    f"({len(spec.locales)} locale(s))"
+                )
 
         if activate_specs:
             for start in range(0, len(activate_specs), 100):
@@ -1137,7 +1296,7 @@ class GooglePlayIapSync:
         post_existing = self._list_one_time_products()
         remaining: list[str] = []
         for spec in catalog.products:
-            _, _, reasons = self._inspect_product_diff(spec, post_existing.get(spec.product_id))
+            _, _, _, reasons = self._inspect_product_diff(spec, post_existing.get(spec.product_id))
             if reasons:
                 remaining.append(f"{spec.product_id}: {', '.join(reasons)}")
         if remaining:
