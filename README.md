@@ -60,7 +60,7 @@ To reference from a project's `apm.yml`, add `ProjectKokage/agent-workflow` unde
 
 | Package | Purpose |
 |---|---|
-| [`store-listing`](store-listing/README.md) | Compose store screenshots and check, stage or verify listings through the App Store Connect and Google Play APIs; each app keeps its own rules in `store/listing_rules.json` |
+| [`store-listing`](store-listing/README.md) | Compose store screenshots and check, stage or verify listings and in-app purchases (`store-iap-sync`) through the App Store Connect and Google Play APIs; each app keeps its own rules in `store/listing_rules.json` and IAP definitions in `store/metadata/common.json` |
 
 ## License
 

@@ -1,14 +1,25 @@
 # store-listing
 
-Two commands for App Store and Google Play listings:
+Five commands for App Store and Google Play listings, in-app purchases, maintenance, and release preflight:
 
 - `store-listing-compose` frames raw captures with captions and makes Google
   Play feature graphics, an `overview.png` contact sheet and upload ZIPs.
 - `store-listing-sync` checks `listing_copy.md` and every upload image
   offline, then dry-runs, stages or verifies them through the App Store
   Connect and Google Play Developer APIs.
+- `store-iap-sync` checks `store/metadata/common.json` consumable in-app
+  purchases offline, then dry-runs, applies or verifies them (localizations,
+  territory availability, JPY base price schedules / regional prices, and
+  Google Play purchase-option activation) through the App Store Connect and
+  Google Play Developer APIs.
+- `store-play-maintenance` validates and runs targeted Google Play Console
+  maintenance (`details.contactEmail` sync from `store/metadata/common.json`
+  and pruning empty shell draft releases from tracks).
+- `store-release-preflight` fails closed unless a store release build is run
+  from the primary repository checkout (not a linked git worktree) on clean
+  `main` matching `origin/main` with no forbidden dev-override env vars set.
 
-Both run from an app repository's root and read that app's files. Writing
+All five run from an app repository's root and read that app's files. Writing
 guidance for the copy itself is the
 [`store-listing-writing`](../skills/store-listing-writing/SKILL.md) skill.
 
@@ -155,6 +166,31 @@ ignored. A count header may carry a note after the count, such as
   `--privacy-url URL`, `--support-url URL`, `--retarget-editable-version`,
   `--play-track TRACK`, `--play-version-code BUILD`, `--play-edit-id ID`,
   `--play-send-for-review`, `--play-commit`.
+
+- **`store-iap-sync`:** `--repo-root DIR` (default `.`),
+  `--mode check|dry-run|apply|verify` (default `check`),
+  `--store all|app-store|google-play` (default `all`),
+  `--secrets-dir DIR`, `--asc-key PATH`, `--asc-key-id ID`,
+  `--asc-issuer-id UUID|PATH`, `--asc-app-id ID`, `--play-service-account PATH`,
+  `--play-pricing-source-package PKG`, `--exclude-territory CODE` (repeatable).
+- **`store-play-maintenance`:** `--repo-root DIR` (default `.`),
+  `--mode check|dry-run|apply|verify` (default `check`),
+  `--android-package ID`, `--sync-contact-email` or `--contact-email EMAIL`,
+  `--prune-empty-drafts TRACK` (repeatable), `--secrets-dir DIR`,
+  `--play-service-account PATH`, `--play-send-for-review`,
+  `--play-supersede-in-review`, `--play-commit`.
+- **`store-release-preflight`:** `--repo-dir DIR` (default `.`),
+  `--branch NAME` (default `main`), `--remote-ref REF` (default `origin/main`),
+  `--no-fetch`, `--forbid-env VAR` (repeatable).
+
+## Release build preflight
+
+Run before building `.xcarchive`, `.ipa`, or `.aab` release artifacts so builds
+never run inside a disposable linked worktree or from an unmerged/dirty branch:
+
+```sh
+store-release-preflight --forbid-env MINORI_APP_URL
+```
 
 ## Live runs
 
