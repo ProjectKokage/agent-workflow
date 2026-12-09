@@ -30,6 +30,26 @@ git fetch origin main
 git worktree add -b <branch> "../$(basename "$(git rev-parse --show-toplevel)")-worktrees/<branch>" origin/main
 ```
 
+## Store & Production Release Builds (Primary `main` Only)
+
+Linked worktrees (`*-worktrees/<branch>`) and non-`main` branches are strictly for
+development, testing, and PR verification — **never** build store release artifacts
+(`.xcarchive`, `.ipa`, `.aab`) or leave shipped dSYMs / R8 `mapping.txt` inside a
+worktree or on an unmerged/dirty branch. Deleting a merged worktree destroys
+gitignored crash-symbolication files and breaks 1-to-1 commit provenance.
+
+Before any store release build:
+
+1. Land all release changes (including version/build bumps) via PR merged into `main`.
+2. Switch the **primary repository checkout** (`git rev-parse --git-dir` equals
+   `git rev-parse --git-common-dir`) to clean `main` synced with `origin/main`
+   (stash any unrelated WIP first without discarding it).
+3. Run the fail-closed preflight check (`mise run release:preflight` or
+   `store-release-preflight`) — refuse to build if it fails.
+4. Keep durable copies of shipped artifacts (`.xcarchive`, `.aab`, `mapping.txt`,
+   plus a SHA-256 `release-manifest.json`) in the primary checkout (e.g.
+   `output/release-<version>-<short_sha>/`), never in a disposable worktree.
+
 ## Safe pruning
 
 Never delete a worktree with uncommitted changes or unmerged commits without explicit
