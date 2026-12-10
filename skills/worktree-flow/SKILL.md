@@ -16,6 +16,15 @@ description: >-
 2. **PR base:** Every PR targets `main` (never a release branch).
 3. **Fresh base:** Always branch from `origin/main` so worktrees do not carry stale
    base commits.
+4. **Worktree location:** Keep the primary checkout free for clean `main`. Every
+   linked task worktree lives under `../<repo>-worktrees/<branch>` — never create
+   ad-hoc sibling directories outside `<repo>-worktrees/` or inside `/tmp`.
+5. **Store & production release builds (banned in worktrees):** Never build store
+   release artifacts (`.aab`, `.xcarchive`, `.ipa`, or `mise run release:app`) inside
+   a linked worktree or on an unmerged branch. Land the version/release-prep PR into
+   `main` first, fast-forward the primary checkout to `origin/main`, and run the
+   release build strictly from the primary checkout gated by `mise run release:preflight`
+   (`templates/release-preflight.sh`).
 
 ## Creating a worktree
 
