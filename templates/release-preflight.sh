@@ -4,7 +4,7 @@
 # worktree, via a symlink, or on an unmerged branch.
 #
 # Usage:
-#   release-preflight.sh [--forbid-env VAR]... [--require-real-sibling DIR]...
+#   release-preflight.sh [--forbid-env VAR]... [--forbid-path PATH]... [--require-real-sibling DIR]...
 #
 # Environment:
 #   RELEASE_NO_FETCH=1  Skip 'git fetch origin' and compare against existing refs/remotes/origin/main.
@@ -53,6 +53,7 @@ has_symlink_component() {
 }
 
 forbidden_envs=()
+forbidden_paths=()
 real_siblings=()
 
 while [[ $# -gt 0 ]]; do
@@ -63,6 +64,14 @@ while [[ $# -gt 0 ]]; do
 				exit 2
 			fi
 			forbidden_envs+=("$2")
+			shift 2
+			;;
+		--forbid-path)
+			if [[ $# -lt 2 || -z "$2" ]]; then
+				echo "error: --forbid-path requires a path" >&2
+				exit 2
+			fi
+			forbidden_paths+=("$2")
 			shift 2
 			;;
 		--require-real-sibling)
@@ -82,6 +91,20 @@ while [[ $# -gt 0 ]]; do
 			exit 2
 			;;
 	esac
+done
+
+for git_var in \
+	GIT_DIR \
+	GIT_WORK_TREE \
+	GIT_INDEX_FILE \
+	GIT_COMMON_DIR \
+	GIT_OBJECT_DIRECTORY \
+	GIT_ALTERNATE_OBJECT_DIRECTORIES \
+	GIT_NAMESPACE; do
+	if [[ -n "${!git_var+x}" ]]; then
+		echo "error: ${git_var} must be unset for store release builds" >&2
+		exit 1
+	fi
 done
 
 if [[ "$(git rev-parse --is-inside-work-tree 2>/dev/null || true)" != "true" ]]; then
@@ -121,7 +144,10 @@ if [[ -n "$dirty" ]]; then
 	exit 1
 fi
 
-if [[ "${RELEASE_NO_FETCH:-0}" != "1" ]]; then
+fetch_note=""
+if [[ "${RELEASE_NO_FETCH:-0}" == "1" ]]; then
+	fetch_note="; fetch=skipped"
+else
 	git fetch origin '+refs/heads/main:refs/remotes/origin/main' --quiet
 fi
 
@@ -142,6 +168,13 @@ for var in ${forbidden_envs[@]+"${forbidden_envs[@]}"}; do
 	fi
 done
 
+for fpath in ${forbidden_paths[@]+"${forbidden_paths[@]}"}; do
+	if [[ -e "$fpath" || -L "$fpath" ]]; then
+		echo "error: forbidden file or override '$fpath' exists; remove it before building a release" >&2
+		exit 1
+	fi
+done
+
 for sib in ${real_siblings[@]+"${real_siblings[@]}"}; do
 	if has_symlink_component "$sib" "$phys_pwd"; then
 		echo "error: sibling checkout '$sib' must be a real directory, not a symlink" >&2
@@ -156,7 +189,7 @@ for sib in ${real_siblings[@]+"${real_siblings[@]}"}; do
 		exit 1
 	fi
 	sib_toplevel="$(git -C "$sib" rev-parse --path-format=absolute --show-toplevel)"
-	if [[ "$sib_toplevel" == "$toplevel" || "${toplevel}/" == "${sib_toplevel}/"* ]]; then
+	if [[ "$sib_toplevel" == "$toplevel" || "${toplevel}/" == "${sib_toplevel}/"* || "${sib_toplevel}/" == "${toplevel}/"* ]]; then
 		echo "error: sibling checkout '$sib' resolves to '$sib_toplevel', not a separate sibling repository" >&2
 		exit 1
 	fi
@@ -174,4 +207,4 @@ for sib in ${real_siblings[@]+"${real_siblings[@]}"}; do
 	fi
 done
 
-echo "RELEASE_PREFLIGHT=PASS ($PWD @ main ${head_sha:0:7})"
+echo "RELEASE_PREFLIGHT=PASS ($PWD @ main ${head_sha:0:7}${fetch_note})"

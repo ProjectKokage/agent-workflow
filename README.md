@@ -23,7 +23,7 @@ Shared APM skill package, Git guardrail templates, pre-handoff Output Gate, and 
   and production release builds from running in a linked git worktree, via a symlink
   or subdirectory, on a non-`main` or unmerged branch, with dirty tracked files, with
   dev/staging override environment variables set, or against symlinked/non-primary/dirty
-  sibling checkouts, verified by 27 mutation tests in `tests/test-release-preflight.sh`.
+  sibling checkouts, verified by 30 mutation tests in `tests/test-release-preflight.sh`.
 
 ## Setup
 

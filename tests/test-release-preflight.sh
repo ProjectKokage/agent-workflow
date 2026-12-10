@@ -100,6 +100,10 @@ assert_fail_contains "blocks standard linked worktree on task branch" \
 	"never in a linked worktree" \
 	bash -c "cd '$WT_DIR' && bash '$PREFLIGHT'"
 
+assert_fail_contains "blocks GIT_DIR/GIT_WORK_TREE override inside linked worktree" \
+	"GIT_DIR must be unset" \
+	bash -c "cd '$WT_DIR' && GIT_DIR='${PRIMARY}/.git' GIT_WORK_TREE='$WT_DIR' bash '$PREFLIGHT'"
+
 git -C "$PRIMARY" worktree add -q --detach "$ADHOC_WT" origin/main
 assert_fail_contains "blocks ad-hoc sibling linked worktree even at origin/main commit" \
 	"never in a linked worktree" \
@@ -170,6 +174,14 @@ assert_fail_contains "blocks non-empty forbidden env" \
 assert_fail_contains "blocks empty-but-set forbidden env" \
 	"APP_BASE_URL must be unset" \
 	bash -c "cd '$PRIMARY' && APP_BASE_URL='' bash '$PREFLIGHT' --forbid-env APP_BASE_URL"
+
+assert_pass "passes when forbidden path is absent" \
+	bash -c "cd '$PRIMARY' && bash '$PREFLIGHT' --forbid-path pubspec_overrides.yaml"
+printf 'dependency_overrides: {}\n' > "${PRIMARY}/pubspec_overrides.yaml"
+assert_fail_contains "blocks when forbidden path exists" \
+	"pubspec_overrides.yaml" \
+	bash -c "cd '$PRIMARY' && bash '$PREFLIGHT' --forbid-path pubspec_overrides.yaml"
+rm -f "${PRIMARY}/pubspec_overrides.yaml"
 
 assert_pass "passes with clean real sibling checkout" \
 	bash -c "cd '$PRIMARY' && bash '$PREFLIGHT' --require-real-sibling ../sibling-pkg"
