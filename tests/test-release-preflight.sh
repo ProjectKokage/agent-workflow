@@ -60,7 +60,7 @@ SIBLING_LINK="${TMP_ROOT}/sibling-pkg-link"
 SIBLING_WT="${TMP_ROOT}/sibling-pkg-wt"
 NON_GIT_DIR="${TMP_ROOT}/plain-dir"
 
-git init --bare -q "$ORIGIN"
+git init --bare -q -b main "$ORIGIN"
 git init -q -b main "$PRIMARY"
 git -C "$PRIMARY" config user.email "test@example.com"
 git -C "$PRIMARY" config user.name "Test"
@@ -142,7 +142,7 @@ git -C "$PRIMARY" tag -d origin/main >/dev/null
 git -C "$PRIMARY" reset -q --hard refs/remotes/origin/main
 
 OTHER="${TMP_ROOT}/other"
-git clone -q "$ORIGIN" "$OTHER"
+git clone -q -b main "$ORIGIN" "$OTHER"
 git -C "$OTHER" config user.email "test@example.com"
 git -C "$OTHER" config user.name "Test"
 printf 'version: 1.0.2+3\n' > "${OTHER}/pubspec.yaml"
