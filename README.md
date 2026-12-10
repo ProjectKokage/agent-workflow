@@ -20,10 +20,10 @@ Shared APM skill package, Git guardrail templates, pre-handoff Output Gate, and 
   `git --no-verify` / `--force`) or unconfigured `gcloud` snippets to humans, verified
   by 11 unit tests in `tests/test_output_gate.py`.
 - **Fail-closed release preflight (`templates/release-preflight.sh`)**: blocks store
-  and production release builds from running in a linked git worktree, on a non-`main`
-  or unmerged branch, with dirty tracked files, with dev/staging override environment
-  variables set, or against symlinked/dirty sibling checkouts, verified by 17 mutation
-  tests in `tests/test-release-preflight.sh`.
+  and production release builds from running in a linked git worktree, via a symlink
+  or subdirectory, on a non-`main` or unmerged branch, with dirty tracked files, with
+  dev/staging override environment variables set, or against symlinked/non-primary/dirty
+  sibling checkouts, verified by 27 mutation tests in `tests/test-release-preflight.sh`.
 
 ## Setup
 
@@ -35,6 +35,7 @@ mise run test
 
 # Or run the test suites directly:
 bash tests/test-lefthook.sh
+bash tests/test-release-preflight.sh
 python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 
 # Install skills globally for Claude Code + Antigravity CLI:

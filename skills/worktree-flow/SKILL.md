@@ -2,7 +2,9 @@
 name: worktree-flow
 description: >-
   Standard workflow for creating task branches and fresh git worktrees from
-  origin/main, enforcing branch naming rules, and safely pruning merged worktrees.
+  origin/main, enforcing non-codex branch naming, keeping store/production
+  release builds strictly on primary clean main via release:preflight, and
+  safely pruning merged worktrees.
 ---
 
 # Worktree & Branch Workflow

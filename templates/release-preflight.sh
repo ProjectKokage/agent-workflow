@@ -1,12 +1,56 @@
 #!/usr/bin/env bash
 # Fail-closed check that store/production release builds run only in the primary
-# checkout on clean 'main' matching 'origin/main', never inside a linked git
-# worktree or on an unmerged branch.
+# checkout root on clean 'main' matching 'origin/main', never inside a linked git
+# worktree, via a symlink, or on an unmerged branch.
 #
 # Usage:
 #   release-preflight.sh [--forbid-env VAR]... [--require-real-sibling DIR]...
+#
+# Environment:
+#   RELEASE_NO_FETCH=1  Skip 'git fetch origin' and compare against existing refs/remotes/origin/main.
 
 set -euo pipefail
+
+has_symlink_component() {
+	local target="$1" phys_pwd="$2"
+	while [[ "$target" == */ && "$target" != "/" ]]; do
+		target="${target%/}"
+	done
+	[[ -L "$target" ]] && return 0
+
+	local cur="" rest="$target" seg cur_phys
+	if [[ "$rest" == /* ]]; then
+		cur="/"
+		rest="${rest#/}"
+	fi
+	while [[ -n "$rest" ]]; do
+		if [[ "$rest" == */* ]]; then
+			seg="${rest%%/*}"
+			rest="${rest#*/}"
+		else
+			seg="$rest"
+			rest=""
+		fi
+		[[ -z "$seg" || "$seg" == "." ]] && continue
+		if [[ -z "$cur" ]]; then
+			cur="$seg"
+		elif [[ "$cur" == "/" ]]; then
+			cur="/$seg"
+		else
+			cur="$cur/$seg"
+		fi
+		if [[ -L "$cur" ]]; then
+			if [[ "$cur" == /* && "$(dirname "$cur")" == "/" ]]; then
+				cur_phys="$(cd "$cur" 2>/dev/null && pwd -P || true)"
+				if [[ -n "$cur_phys" && "${phys_pwd}/" == "${cur_phys}/"* ]]; then
+					continue
+				fi
+			fi
+			return 0
+		fi
+	done
+	return 1
+}
 
 forbidden_envs=()
 real_siblings=()
@@ -30,7 +74,7 @@ while [[ $# -gt 0 ]]; do
 			shift 2
 			;;
 		-h|--help)
-			sed -n '2,8s/^# \{0,1\}//p' "$0"
+			sed -n '2,10s/^# \{0,1\}//p' "$0"
 			exit 0
 			;;
 		*)
@@ -52,8 +96,20 @@ if [[ "$git_dir" != "$common_dir" ]]; then
 	exit 1
 fi
 
-branch="$(git symbolic-ref --quiet --short HEAD || true)"
-if [[ "$branch" != "main" ]]; then
+toplevel="$(git rev-parse --path-format=absolute --show-toplevel)"
+phys_pwd="$(pwd -P)"
+if [[ "$phys_pwd" != "$toplevel" ]]; then
+	echo "error: store release builds must run from the primary checkout root ($toplevel), not '$PWD'" >&2
+	exit 1
+fi
+if has_symlink_component "$PWD" "$phys_pwd"; then
+	echo "error: store release builds must run from the real primary checkout directory, not via symlink '$PWD'" >&2
+	exit 1
+fi
+
+branch_ref="$(git symbolic-ref --quiet HEAD || true)"
+if [[ "$branch_ref" != "refs/heads/main" ]]; then
+	branch="${branch_ref#refs/heads/}"
 	echo "error: store release builds must run on branch 'main' (current: ${branch:-detached HEAD})" >&2
 	exit 1
 fi
@@ -66,11 +122,14 @@ if [[ -n "$dirty" ]]; then
 fi
 
 if [[ "${RELEASE_NO_FETCH:-0}" != "1" ]]; then
-	git fetch origin main --quiet
+	git fetch origin '+refs/heads/main:refs/remotes/origin/main' --quiet
 fi
 
 head_sha="$(git rev-parse --verify 'HEAD^{commit}')"
-origin_sha="$(git rev-parse --verify 'origin/main^{commit}')"
+if ! origin_sha="$(git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}')"; then
+	echo "error: refs/remotes/origin/main not found; fetch origin/main first" >&2
+	exit 1
+fi
 if [[ "$head_sha" != "$origin_sha" ]]; then
 	echo "error: HEAD (${head_sha:0:7}) does not match origin/main (${origin_sha:0:7}); merge and fast-forward 'main' first" >&2
 	exit 1
@@ -84,7 +143,7 @@ for var in ${forbidden_envs[@]+"${forbidden_envs[@]}"}; do
 done
 
 for sib in ${real_siblings[@]+"${real_siblings[@]}"}; do
-	if [[ -L "$sib" ]]; then
+	if has_symlink_component "$sib" "$phys_pwd"; then
 		echo "error: sibling checkout '$sib' must be a real directory, not a symlink" >&2
 		exit 1
 	fi
@@ -92,13 +151,26 @@ for sib in ${real_siblings[@]+"${real_siblings[@]}"}; do
 		echo "error: required sibling checkout '$sib' does not exist" >&2
 		exit 1
 	fi
-	if git -C "$sib" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-		sib_dirty="$(git -C "$sib" status --porcelain --untracked-files=no)"
-		if [[ -n "$sib_dirty" ]]; then
-			echo "error: sibling checkout '$sib' has uncommitted tracked changes:" >&2
-			printf '%s\n' "$sib_dirty" >&2
-			exit 1
-		fi
+	if [[ "$(git -C "$sib" rev-parse --is-inside-work-tree 2>/dev/null || true)" != "true" ]]; then
+		echo "error: sibling checkout '$sib' is not a git working tree" >&2
+		exit 1
+	fi
+	sib_toplevel="$(git -C "$sib" rev-parse --path-format=absolute --show-toplevel)"
+	if [[ "$sib_toplevel" == "$toplevel" || "${toplevel}/" == "${sib_toplevel}/"* ]]; then
+		echo "error: sibling checkout '$sib' resolves to '$sib_toplevel', not a separate sibling repository" >&2
+		exit 1
+	fi
+	sib_git_dir="$(git -C "$sib" rev-parse --path-format=absolute --git-dir)"
+	sib_common_dir="$(git -C "$sib" rev-parse --path-format=absolute --git-common-dir)"
+	if [[ "$sib_git_dir" != "$sib_common_dir" ]]; then
+		echo "error: sibling checkout '$sib' must be a primary checkout, never a linked worktree" >&2
+		exit 1
+	fi
+	sib_dirty="$(git -C "$sib" status --porcelain --untracked-files=no)"
+	if [[ -n "$sib_dirty" ]]; then
+		echo "error: sibling checkout '$sib' has uncommitted tracked changes:" >&2
+		printf '%s\n' "$sib_dirty" >&2
+		exit 1
 	fi
 done
 
