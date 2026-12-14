@@ -6,6 +6,10 @@ uv = "0.13"
 description = "Run guardrail mutation tests against templates/lefthook.yml"
 run = "bash tests/test-lefthook.sh"
 
+[tasks."test:release-preflight"]
+description = "Run mutation tests against templates/release-preflight.sh"
+run = "bash tests/test-release-preflight.sh"
+
 [tasks."test:output-gate"]
 description = "Run unit tests for templates/output-gate-stop.py"
 run = "python3 -B -m unittest discover -s tests -p 'test_*.py' -v"
@@ -17,4 +21,4 @@ run = "uv run --locked -q python -B -m unittest discover -s tests -p 'test_*.py'
 
 [tasks.test]
 description = "Run all workflow guardrail, template and package tests"
-depends = ["test:lefthook", "test:output-gate", "test:store-listing"]
+depends = ["test:lefthook", "test:release-preflight", "test:output-gate", "test:store-listing"]
