@@ -1,0 +1,12 @@
+# Optional part for repositories that lint staged web files with a
+# `mise run lint:file -- <files>` task. Load it after lefthook/base.yml.
+# `agent-workflow-lint-staged` replaces the consumer's failing marker of the
+# same name, as in lefthook/base.yml.
+
+pre-commit:
+  commands:
+    agent-workflow-lint-staged:
+      run: "true"
+    lint-staged:
+      glob: '*.{js,ts,svelte,json,css,html,md,yml,yaml}'
+      run: mise run lint:file -- {staged_files}

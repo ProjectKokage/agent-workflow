@@ -3,11 +3,11 @@ lefthook = "2"
 uv = "0.13"
 
 [tasks."test:lefthook"]
-description = "Run guardrail mutation tests against templates/lefthook.yml"
+description = "Run guardrail mutation tests against lefthook/ loaded through templates/lefthook.yml"
 run = "bash tests/test-lefthook.sh"
 
 [tasks."test:release-preflight"]
-description = "Run mutation tests against templates/release-preflight.sh"
+description = "Run mutation tests against the release-preflight script and its packaged command"
 run = "bash tests/test-release-preflight.sh"
 
 [tasks."test:output-gate"]

@@ -1,0 +1,96 @@
+# Shared guards every repository loads through lefthook `remotes`
+# (see templates/lefthook.yml): branch names, whitespace, pushes to `main`
+# and AI attribution in commit messages.
+#
+# Each hook also defines `agent-workflow-base`. The consumer's own
+# lefthook.yml defines the same command as a failure, and lefthook merges a
+# remote config over the local one, so the failure is replaced only when this
+# file was fetched and loaded. Without it, every hook fails closed instead of
+# silently running without these guards.
+
+pre-commit:
+  parallel: true
+  commands:
+    agent-workflow-base:
+      run: "true"
+    branch-guard:
+      run: |
+        branch="$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD)"
+        if printf '%s' "$branch" | grep -qiE '^codex'; then
+          echo "error: branch '$branch' must not start with 'codex'. Rename it first." >&2
+          exit 1
+        fi
+        if [ "$branch" = "main" ] && git rev-parse --verify --quiet origin/main >/dev/null; then
+          echo "error: direct commits on 'main' are blocked. Create a task branch first." >&2
+          exit 1
+        fi
+    diff-check:
+      run: git diff --cached --check
+
+commit-msg:
+  commands:
+    agent-workflow-base:
+      run: "true"
+    no-ai-attribution:
+      run: |
+        pattern='Co-Authored-By:.*(Claude|Anthropic|Codex|Gemini|Copilot|noreply@anthropic)|Generated with \[?(Claude|Codex|Gemini|Copilot)|Claude-Session'
+        if grep -qiE "$pattern" "{1}"; then
+          echo "error: AI attribution trailers are blocked in commit messages." >&2
+          exit 1
+        fi
+
+pre-push:
+  # lefthook skips a pre-push command when the push changes no files, unless
+  # the command uses {files}. This file set and the reference on the first line
+  # of each script keep the guards running for every push.
+  files: git ls-files lefthook.yml
+  commands:
+    agent-workflow-base:
+      run: |
+        # Keeps lefthook from skipping this marker: {files}
+        true
+    push-guard:
+      use_stdin: true
+      run: |
+        # Keeps lefthook from skipping this guard: {files}
+        # Checks exactly the commits being pushed. The repository's full
+        # verification runs before a PR is marked ready.
+        zero="0000000000000000000000000000000000000000"
+        base=""
+        if git rev-parse --verify --quiet origin/main >/dev/null; then
+          base="origin/main"
+        fi
+        while read -r local_ref local_oid remote_ref remote_oid; do
+          [ -n "${remote_ref:-}" ] || continue
+          remote_branch="${remote_ref#refs/heads/}"
+          local_branch="${local_ref#refs/heads/}"
+          if [ "$remote_ref" = "refs/heads/main" ]; then
+            if [ "$local_oid" = "$zero" ]; then
+              echo "error: deleting remote 'main' is blocked." >&2
+            else
+              echo "error: direct push to 'main' is blocked. Open a PR from a task branch." >&2
+            fi
+            exit 1
+          fi
+          [ "$local_oid" != "$zero" ] || continue
+          if [ "$local_ref" = "refs/heads/main" ]; then
+            echo "error: pushing local 'main' is blocked. Push a task branch instead." >&2
+            exit 1
+          fi
+          for b in "$remote_branch" "$local_branch"; do
+            if printf '%s' "$b" | grep -qiE '^codex'; then
+              echo "error: branch '${b}' must not start with 'codex'." >&2
+              exit 1
+            fi
+          done
+          [ -n "$base" ] || continue
+          if ! git diff --check "${base}...${local_oid}"; then
+            echo "error: whitespace errors in the commits pushed to '${remote_branch}'." >&2
+            exit 1
+          fi
+          attr_pattern='Co-Authored-By:.*(Claude|Anthropic|Codex|Gemini|Copilot|noreply@anthropic)|Generated with \[?(Claude|Codex|Gemini|Copilot)|Claude-Session'
+          if git log --format=%B "${base}..${local_oid}" | grep -qiE "$attr_pattern"; then
+            echo "error: pushed commits contain blocked AI attribution trailers." >&2
+            exit 1
+          fi
+        done
