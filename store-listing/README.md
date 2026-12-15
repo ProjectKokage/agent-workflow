@@ -44,11 +44,13 @@ store-listing-sync --bundle-dir BUNDLE --store app-store --mode apply
 | `store/metadata/common.json` | `iosBundleIdentifier`, `androidApplicationId`, `urls.{marketing,privacy,support}`, `distributingEntity` |
 | `store/listing_rules.json` | The app's own rules (below); optional |
 | `BUNDLE/captions.json`, `BUNDLE/raw/{iphone,ipad,android}/{ja,en,zhs,zht}_<slot>.png` | Composition (`raw/iphone63/` is read when `raw/iphone/` is absent) |
-| `BUNDLE/listing_copy.md`, `BUNDLE/upload/` | Check and sync |
+| `BUNDLE/listing_copy.md`, `BUNDLE/upload/`, optional `BUNDLE/captions.json` | Check and sync |
 | `--secrets-dir`, `$STORE_SECRETS_DIR`, or explicit `--asc-key` / `--play-service-account` | App Store Connect `.p8` key with `asc_issuer_id.txt` (or `--asc-key-id` / `--asc-issuer-id`); Google Play service account `.json` |
 
-The tool keeps the store rules: field limits, App Store keyword separators, image sizes and counts, and Apple names that Google Play listings
-must not use. Each app keeps its own rules in `store/listing_rules.json`:
+The tool keeps the store rules: field limits, App Store keyword separators,
+App Store Guideline 2.3.7 metadata and screenshot-caption price/free bans,
+image sizes and counts, and Apple names that Google Play listings must not use.
+Each app keeps its own rules in `store/listing_rules.json`:
 
 ```json
 {
@@ -77,6 +79,15 @@ Every key except `schemaVersion` is optional, and unknown keys are refused.
 
 - **Locales.** `locales` defaults to all four. A Japanese-only app lists
   `["ja"]`, and only its Japanese sections and folders are checked.
+- **App Store Guideline 2.3.7 (no pricing / "free" references in metadata or
+  screenshots).** `store-listing-sync` refuses price, currency, "free"
+  (`無料`, `Free`, `免费`, `免費`), and discount/sale wording in App Store
+  Name, Subtitle, Keywords, Promotional text, and `BUNDLE/captions.json`
+  `captions` (when present, for `--store all` and `--store app-store`; skipped
+  for `--store google-play`); `store-listing-compose` refuses them in
+  `captions.json` `captions`. Describe pricing or free features in the App
+  Store Description instead. App Store `Description` and `What's New`, Google
+  Play `feature_captions`, and Google Play listing fields are exempt.
 - **Play-only exclusions.** The tool refuses Apple names (`Apple`, `iPhone`,
   `iPad`, `iPadOS`, `iOS`, `macOS`, `Mac`, `HomeKit`, `offer code`,
   `オファーコード`, `VoiceOver`) in Google Play text. Put any app-specific
