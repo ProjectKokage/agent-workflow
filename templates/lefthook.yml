@@ -5,11 +5,13 @@
 # lefthook fetches the remote on `lefthook install` and on each hook run when
 # it is missing, and merges it over this file. A remote that cannot be fetched
 # is skipped with a warning, so each `agent-workflow-*` command below fails
-# until the matching shared part has loaded and replaced it.
+# until the matching shared part has loaded and replaced it. The shared
+# markers also fail unless the parts that loaded are the pinned tag, since
+# lefthook falls back to an older checkout when it cannot fetch a new tag.
 
 remotes:
   - git_url: https://github.com/ProjectKokage/agent-workflow
-    ref: v0.2.0
+    ref: &agent_workflow_ref v0.2.0
     configs:
       - lefthook/base.yml
       # Optional parts; drop the ones that do not apply, with their markers
@@ -18,6 +20,8 @@ remotes:
       - lefthook/lint-staged.yml
 
 templates:
+  # The tag above, which the shared markers compare with the parts that loaded.
+  agent_workflow_ref: *agent_workflow_ref
   # Folder of the repository's SQL migrations, for lefthook/migrations.yml.
   migrations_dir: migrations
 
@@ -46,12 +50,18 @@ commit-msg:
         exit 1
 
 pre-push:
+  # lefthook skips a pre-push command when it finds no pushed files, judged
+  # from HEAD and its upstream rather than the refs being pushed. This file set
+  # and the {files} reference keep the markers running for every push.
+  files: git ls-files lefthook.yml
   commands:
     agent-workflow-base:
       run: |
+        # Keeps lefthook from skipping this marker: {files}
         echo "error: the shared lefthook guards from ProjectKokage/agent-workflow did not load. Run 'lefthook install' with network access, then retry." >&2
         exit 1
     agent-workflow-migrations:
       run: |
+        # Keeps lefthook from skipping this marker: {files}
         echo "error: the shared lefthook guards from ProjectKokage/agent-workflow did not load. Run 'lefthook install' with network access, then retry." >&2
         exit 1

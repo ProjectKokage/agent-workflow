@@ -7,12 +7,27 @@
 # remote config over the local one, so the failure is replaced only when this
 # file was fetched and loaded. Without it, every hook fails closed instead of
 # silently running without these guards.
+#
+# When lefthook cannot fetch a newly pinned tag, it falls back to any older
+# checkout of this repository it still has. So each marker also compares the
+# version below with the tag the consumer pins in `agent_workflow_ref`, and
+# fails when they differ. Set it to the tag before cutting a version; the
+# tests check that it matches apm.yml.
+
+templates:
+  agent_workflow_version: v0.2.0
 
 pre-commit:
   parallel: true
   commands:
     agent-workflow-base:
-      run: "true"
+      run: |
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded lefthook/base.yml from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
     branch-guard:
       run: |
         branch="$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD)"
@@ -30,7 +45,13 @@ pre-commit:
 commit-msg:
   commands:
     agent-workflow-base:
-      run: "true"
+      run: |
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded lefthook/base.yml from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
     no-ai-attribution:
       run: |
         pattern='Co-Authored-By:.*(Claude|Anthropic|Codex|Gemini|Copilot|noreply@anthropic)|Generated with \[?(Claude|Codex|Gemini|Copilot)|Claude-Session'
@@ -40,15 +61,22 @@ commit-msg:
         fi
 
 pre-push:
-  # lefthook skips a pre-push command when the push changes no files, unless
-  # the command uses {files}. This file set and the reference on the first line
-  # of each script keep the guards running for every push.
+  # lefthook skips a pre-push command when it finds no pushed files, and it
+  # works those out from HEAD and its upstream, not from the refs being pushed.
+  # So pushing another ref while HEAD is up to date would skip every command.
+  # This file set and the {files} reference in each script keep the guards
+  # running for every push.
   files: git ls-files lefthook.yml
   commands:
     agent-workflow-base:
       run: |
         # Keeps lefthook from skipping this marker: {files}
-        true
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded lefthook/base.yml from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
     push-guard:
       use_stdin: true
       run: |

@@ -6,16 +6,27 @@
 #
 # A migration that already exists on origin/main (or main) cannot be edited,
 # deleted or renamed; add a new one instead. The guard fails closed when
-# `migrations_dir` is not set. `agent-workflow-migrations` replaces the
-# consumer's failing marker of the same name, as in lefthook/base.yml.
+# `migrations_dir` is not set. lefthook inserts the value as it is, so the
+# guards read it through a quoted here-document. `agent-workflow-migrations`
+# replaces the consumer's failing marker of the same name, as in
+# lefthook/base.yml.
 
 pre-commit:
   commands:
     agent-workflow-migrations:
-      run: "true"
+      run: |
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded lefthook/migrations.yml from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
     immutable-migrations:
       run: |
-        dir='{migrations_dir}'
+        dir="$(cat <<'MIGRATIONS_DIR'
+        {migrations_dir}
+        MIGRATIONS_DIR
+        )"
         case "$dir" in
           "" | \{*)
             echo "error: set templates.migrations_dir in lefthook.yml to use lefthook/migrations.yml." >&2
@@ -44,12 +55,20 @@ pre-push:
     agent-workflow-migrations:
       run: |
         # Keeps lefthook from skipping this marker: {files}
-        true
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded lefthook/migrations.yml from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
     immutable-migrations-push:
       use_stdin: true
       run: |
         # Keeps lefthook from skipping this guard: {files}
-        dir='{migrations_dir}'
+        dir="$(cat <<'MIGRATIONS_DIR'
+        {migrations_dir}
+        MIGRATIONS_DIR
+        )"
         case "$dir" in
           "" | \{*)
             echo "error: set templates.migrations_dir in lefthook.yml to use lefthook/migrations.yml." >&2

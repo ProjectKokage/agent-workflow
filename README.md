@@ -10,8 +10,9 @@ Shared APM skill package, Git guardrail templates, pre-handoff Output Gate, and 
   repository loads from a pinned tag through lefthook `remotes`: a base every repository
   uses (two-stage branch protection, whitespace checks, AI-attribution guards on
   `commit-msg` plus `--no-verify` / zero-diff `pre-push` guards) and optional parts for
-  immutable migrations and staged web linting. A part that does not load fails every hook
-  instead of being skipped. Verified by 35 mutation tests in `tests/test-lefthook.sh`.
+  immutable migrations and staged web linting. A part that does not load, or that loads
+  from a tag other than the pinned one, fails every hook instead of being skipped.
+  Verified by 46 mutation tests in `tests/test-lefthook.sh`.
 - **Tool pinning & unified tasks (`mise.toml`)**: identical locally and in CI.
 - **Declarative guardrails (`templates/claude-settings.json`)**: native
   `permissions.allow` / `permissions.deny` baseline with zero custom hook scripts.
@@ -76,12 +77,27 @@ lefthook merges the remote parts over the repository's `lefthook.yml`, so:
 
 - Keep repository-specific guards under names the shared parts do not use; a shared
   command with the same name replaces a local one.
-- Keep the `agent-workflow-*` commands from the template for each part you load. Each
-  fails until its part has loaded and replaced it, because lefthook skips a remote it
-  cannot fetch with only a warning.
+- Keep the `agent-workflow-*` commands, the `agent_workflow_ref` template and the
+  `pre-push` file set from the template. Each marker fails until its part has loaded and
+  replaced it, because lefthook skips a remote it cannot fetch with only a warning. The
+  shared markers then compare the version the parts declare with `agent_workflow_ref`,
+  because when lefthook cannot fetch a newly pinned tag it falls back to an older
+  checkout of this repository.
+- `templates.migrations_dir` may contain spaces; lefthook inserts it as written.
 
-`lefthook install` fetches the parts into `.git/info/lefthook-remotes/`; a hook run
-fetches them when they are missing.
+`lefthook install` fetches the parts into `.git/info/lefthook-remotes/`, shared by the
+checkout's linked worktrees; a hook run fetches them when they are missing. A fresh clone
+therefore needs network access before its first commit or push.
+
+### Cut a version
+
+1. In one PR, set `version` in `apm.yml` and `agent_workflow_version` in
+   `lefthook/base.yml` to the new version (`0.3.0` and `v0.3.0`); `mise run test` checks
+   that they match.
+2. Push the tag (`v0.3.0`) on that PR's final commit. Do not move a tag once a repository
+   pins it.
+3. In each repository, pin the commit in `mise.toml` and `apm.yml` and the tag in
+   `lefthook.yml` together.
 
 ### Other templates
 

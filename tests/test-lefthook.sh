@@ -65,7 +65,19 @@ assert_pass() {
   fi
 }
 
-# The shared parts, published at a tag in a local repository.
+echo "0a. Version of the shared parts"
+APM_VERSION="$(sed -n 's/^version: //p' "${REPO_DIR}/apm.yml")"
+PARTS_VERSION="$(sed -n 's/^  agent_workflow_version: //p' "${REPO_DIR}/lefthook/base.yml")"
+if [ -n "$APM_VERSION" ] && [ "$PARTS_VERSION" = "v${APM_VERSION}" ]; then
+  printf '  [pass] lefthook/base.yml declares v%s, the apm.yml version\n' "$APM_VERSION"
+  PASSED=$((PASSED + 1))
+else
+  printf '  [FAIL] lefthook/base.yml declares %s, apm.yml has %s\n' "$PARTS_VERSION" "$APM_VERSION" >&2
+  FAILED=$((FAILED + 1))
+fi
+
+# The shared parts, published at a tag in a local repository. Their declared
+# version is set to the tag, as when a version is cut.
 SHARED="${TMP_ROOT}/agent-workflow"
 SHARED_URL="file://${SHARED}"
 SHARED_TAG="v9.9.9"
@@ -73,18 +85,28 @@ git init -q -b main "$SHARED"
 git -C "$SHARED" config user.email "test@example.com"
 git -C "$SHARED" config user.name "Test"
 cp -R "${REPO_DIR}/lefthook" "${SHARED}/lefthook"
-git -C "$SHARED" add lefthook
-git -C "$SHARED" commit -q -m "shared parts"
-git -C "$SHARED" tag "$SHARED_TAG"
 
-# consumer_config [GIT_URL]: the consumer template, its remote pointed at the local tag.
+# publish_shared TAG: commit the shared parts declaring TAG, and tag them.
+publish_shared() {
+  local tag="$1"
+  sed -i.bak -e "s|^  agent_workflow_version: .*|  agent_workflow_version: ${tag}|" "${SHARED}/lefthook/base.yml"
+  rm -f "${SHARED}/lefthook/base.yml.bak"
+  grep -q "^  agent_workflow_version: ${tag}\$" "${SHARED}/lefthook/base.yml"
+  git -C "$SHARED" add lefthook
+  git -C "$SHARED" commit -q -m "shared parts ${tag}"
+  git -C "$SHARED" tag "$tag"
+}
+publish_shared "$SHARED_TAG"
+
+# consumer_config [GIT_URL] [TAG]: the consumer template, its remote pointed at the local tag.
 consumer_config() {
-  local git_url="${1:-$SHARED_URL}"
+  local git_url="${1:-$SHARED_URL}" tag="${2:-$SHARED_TAG}"
   sed -e "s|git_url: https://github.com/ProjectKokage/agent-workflow\$|git_url: ${git_url}|" \
-    -e "s|^    ref: .*|    ref: ${SHARED_TAG}|" "$TEMPLATE"
+    -e "s|^    ref: &agent_workflow_ref .*|    ref: \\&agent_workflow_ref ${tag}|" "$TEMPLATE"
 }
 
-if ! consumer_config | grep -q "git_url: ${SHARED_URL}\$" || ! consumer_config | grep -q "ref: ${SHARED_TAG}\$"; then
+if ! consumer_config | grep -q "git_url: ${SHARED_URL}\$" \
+  || ! consumer_config | grep -q "ref: &agent_workflow_ref ${SHARED_TAG}\$"; then
   echo "error: could not point templates/lefthook.yml at the local shared repository" >&2
   exit 1
 fi
@@ -98,9 +120,10 @@ make_fixture() {
   git -C "$dir" config user.email "test@example.com"
   git -C "$dir" config user.name "Test"
   git -C "$dir" remote add origin "$origin"
-  mkdir -p "${dir}/migrations" "${dir}/crates/infra/migrations" "${dir}/src"
+  mkdir -p "${dir}/migrations" "${dir}/crates/infra/migrations" "${dir}/db migrations" "${dir}/src"
   printf 'CREATE TABLE t1 (id int);\n' > "${dir}/migrations/0001_init.sql"
   printf 'CREATE TABLE t1 (id int);\n' > "${dir}/crates/infra/migrations/0001_init.sql"
+  printf 'CREATE TABLE t1 (id int);\n' > "${dir}/db migrations/0001_init.sql"
   printf 'export const ok = 1;\n' > "${dir}/src/app.ts"
   printf '# Fixture\n' > "${dir}/README.md"
   cp "$config" "${dir}/lefthook.yml"
@@ -136,7 +159,7 @@ FIXTURE="${TMP_ROOT}/repo"
 consumer_config > "${TMP_ROOT}/full.yml"
 make_fixture "$FIXTURE" "${TMP_ROOT}/full.yml"
 
-echo "0. The shared parts load from the pinned tag"
+echo "0b. The shared parts load from the pinned tag"
 if [ -f "$(git -C "$FIXTURE" rev-parse --path-format=absolute --git-path info)/lefthook-remotes/agent-workflow-${SHARED_TAG}/lefthook/base.yml" ]; then
   printf '  [pass] lefthook install fetched the shared parts at the tag\n'
   PASSED=$((PASSED + 1))
@@ -253,6 +276,15 @@ assert_fail_contains "pre-push fails when the remote did not load" "did not load
   git -C "$MISSING" push -u origin task-missing
 assert_fail_contains "zero-diff pre-push fails when the remote did not load" "did not load" \
   git -C "$MISSING" push origin main:refs/heads/task-zero-diff
+git -C "$MISSING" checkout -q main
+if [ "$(git -C "$MISSING" rev-parse HEAD)" != "$(git -C "$MISSING" rev-parse '@{push}')" ]; then
+  echo "error: expected HEAD to match its upstream for the next cases" >&2
+  exit 1
+fi
+assert_fail_contains "pre-push of another ref to main fails when the remote did not load and HEAD is up to date" \
+  "did not load" git -C "$MISSING" push origin task-missing:refs/heads/main
+assert_fail_contains "pre-push of another ref to codex/* fails when the remote did not load and HEAD is up to date" \
+  "did not load" git -C "$MISSING" push origin task-missing:refs/heads/codex/sneaky
 
 echo "9. Base only: optional parts stay off"
 BASE_ONLY="${TMP_ROOT}/base-only"
@@ -262,6 +294,9 @@ remotes:
     ref: ${SHARED_TAG}
     configs:
       - lefthook/base.yml
+
+templates:
+  agent_workflow_ref: ${SHARED_TAG}
 
 pre-commit:
   commands:
@@ -278,9 +313,11 @@ commit-msg:
         exit 1
 
 pre-push:
+  files: git ls-files lefthook.yml
   commands:
     agent-workflow-base:
       run: |
+        # {files}
         echo "error: the shared lefthook guards did not load." >&2
         exit 1
 YAML
@@ -334,6 +371,51 @@ printf -- '-- edited\n' >> "${CUSTOM}/migrations/0001_init.sql"
 git -C "$CUSTOM" add migrations/0001_init.sql
 assert_pass "custom folder leaves other .sql files alone" \
   git -C "$CUSTOM" commit -m "edit a file outside the migrations folder"
+
+echo "11. A folder name with a space"
+SPACED="${TMP_ROOT}/spaced-migrations-dir"
+consumer_config | sed -e 's|^  migrations_dir: migrations$|  migrations_dir: db migrations|' > "${TMP_ROOT}/spaced.yml"
+if ! grep -q '^  migrations_dir: db migrations$' "${TMP_ROOT}/spaced.yml"; then
+  echo "error: could not set a spaced migrations_dir in the template" >&2
+  exit 1
+fi
+make_fixture "$SPACED" "${TMP_ROOT}/spaced.yml"
+git -C "$SPACED" checkout -q -b task-spaced main
+printf -- '-- edited\n' >> "${SPACED}/db migrations/0001_init.sql"
+git -C "$SPACED" add "db migrations/0001_init.sql"
+assert_fail_contains "pre-commit guards migrations in a folder with a space" "is immutable" \
+  git -C "$SPACED" commit -m "edit spaced migration"
+git -C "$SPACED" commit -q --no-verify -m "edit spaced migration"
+assert_fail_contains "pre-push guards migrations in a folder with a space" "add a new migration instead" \
+  git -C "$SPACED" push -u origin task-spaced
+
+echo "12. Linked worktrees use the shared parts"
+LINKED="${TMP_ROOT}/repo-linked"
+git -C "$FIXTURE" worktree add -q -b task-linked "$LINKED" main
+printf 'export const linked = 1;\n' > "${LINKED}/src/app.ts"
+git -C "$LINKED" add src/app.ts
+assert_fail_contains "linked worktree commit-msg blocks AI attribution" "AI attribution" \
+  git -C "$LINKED" commit -m "feat: linked" -m "$AI_TRAILER"
+assert_pass "linked worktree allows a clean commit" git -C "$LINKED" commit -m "feat: linked"
+assert_fail "linked worktree blocks direct push to main" git -C "$LINKED" push origin HEAD:main
+
+echo "13. A newly pinned tag that cannot be fetched fails instead of using an older one"
+STALE="${TMP_ROOT}/stale-pin"
+make_fixture "$STALE" "${TMP_ROOT}/full.yml"
+NEXT_TAG="v9.9.10"
+publish_shared "$NEXT_TAG"
+mv "$SHARED" "${SHARED}.offline"
+consumer_config "$SHARED_URL" "$NEXT_TAG" > "${STALE}/lefthook.yml"
+stage_change_on_branch "$STALE" task-stale
+assert_fail_contains "pre-commit fails when lefthook falls back to an older tag" \
+  "pins agent-workflow ${NEXT_TAG}, but lefthook loaded lefthook/base.yml from ${SHARED_TAG}" \
+  git -C "$STALE" commit -m "clean message"
+git -C "$STALE" commit -q --no-verify -m "clean message"
+assert_fail_contains "pre-push fails when lefthook falls back to an older tag" \
+  "pins agent-workflow ${NEXT_TAG}" git -C "$STALE" push -u origin task-stale
+mv "${SHARED}.offline" "$SHARED"
+(cd "$STALE" && lefthook install >/dev/null 2>&1)
+assert_pass "the same push passes once the new tag is fetched" git -C "$STALE" push -u origin task-stale
 
 echo ""
 echo "Results: ${PASSED} passed, ${FAILED} failed"

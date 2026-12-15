@@ -6,7 +6,13 @@
 pre-commit:
   commands:
     agent-workflow-lint-staged:
-      run: "true"
+      run: |
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded lefthook/lint-staged.yml from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
     lint-staged:
       glob: '*.{js,ts,svelte,json,css,html,md,yml,yaml}'
       run: mise run lint:file -- {staged_files}
