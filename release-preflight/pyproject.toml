@@ -1,0 +1,15 @@
+[project]
+name = "release-preflight"
+version = "0.2.0"
+description = "Fail-closed check that store and production release builds run in the primary checkout on clean main"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+release-preflight = "release_preflight:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"

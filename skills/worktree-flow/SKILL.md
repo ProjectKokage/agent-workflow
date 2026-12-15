@@ -26,7 +26,9 @@ description: >-
    a linked worktree or on an unmerged branch. Land the version/release-prep PR into
    `main` first, fast-forward the primary checkout to `origin/main`, and run the
    release build strictly from the primary checkout gated by `mise run release:preflight`
-   (`templates/release-preflight.sh`).
+   (the pinned `release-preflight` package). Release checks that run in the primary
+   checkout must read only files Git tracks, because that checkout holds ignored
+   owner files such as `output/` and `node_modules/`.
 
 ## Creating a worktree
 

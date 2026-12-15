@@ -1,0 +1,90 @@
+# Optional part for repositories with SQL migrations. Load it after
+# lefthook/base.yml and name the folder in the consumer's lefthook.yml:
+#
+#   templates:
+#     migrations_dir: migrations
+#
+# A migration that already exists on origin/main (or main) cannot be edited,
+# deleted or renamed; add a new one instead. The guard fails closed when
+# `migrations_dir` is not set. lefthook inserts the value as it is, so the
+# guards read it through a quoted here-document. `agent-workflow-migrations`
+# replaces the consumer's failing marker of the same name, as in
+# lefthook/base.yml.
+
+pre-commit:
+  commands:
+    agent-workflow-migrations:
+      run: |
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded the shared parts from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
+    immutable-migrations:
+      run: |
+        dir="$(cat <<'MIGRATIONS_DIR'
+        {migrations_dir}
+        MIGRATIONS_DIR
+        )"
+        case "$dir" in
+          "" | \{*)
+            echo "error: set templates.migrations_dir in lefthook.yml to use lefthook/migrations.yml." >&2
+            exit 1
+            ;;
+        esac
+        base=""
+        if git rev-parse --verify --quiet origin/main >/dev/null; then
+          base="origin/main"
+        elif git rev-parse --verify --quiet main >/dev/null; then
+          base="main"
+        fi
+        [ -n "$base" ] || exit 0
+        staged="$(git diff --cached --name-only --no-renames --diff-filter=MDT -- "${dir}/*.sql")"
+        [ -n "$staged" ] || exit 0
+        printf '%s\n' "$staged" | while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          if git cat-file -e "${base}:${f}" 2>/dev/null; then
+            echo "error: committed migration '${f}' already exists on ${base} and is immutable. Add a new migration instead." >&2
+            exit 1
+          fi
+        done
+
+pre-push:
+  commands:
+    agent-workflow-migrations:
+      run: |
+        # Keeps lefthook from skipping this marker: {files}
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded the shared parts from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
+    immutable-migrations-push:
+      use_stdin: true
+      run: |
+        # Keeps lefthook from skipping this guard: {files}
+        dir="$(cat <<'MIGRATIONS_DIR'
+        {migrations_dir}
+        MIGRATIONS_DIR
+        )"
+        case "$dir" in
+          "" | \{*)
+            echo "error: set templates.migrations_dir in lefthook.yml to use lefthook/migrations.yml." >&2
+            exit 1
+            ;;
+        esac
+        zero="0000000000000000000000000000000000000000"
+        git rev-parse --verify --quiet origin/main >/dev/null || exit 0
+        base="origin/main"
+        while read -r local_ref local_oid remote_ref remote_oid; do
+          [ -n "${remote_ref:-}" ] || continue
+          [ "$local_oid" != "$zero" ] || continue
+          changed="$(git diff --name-only --no-renames --diff-filter=MDT "${base}...${local_oid}" -- "${dir}/*.sql")"
+          if [ -n "$changed" ]; then
+            echo "error: the push changes migrations already on ${base}; add a new migration instead:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+        done

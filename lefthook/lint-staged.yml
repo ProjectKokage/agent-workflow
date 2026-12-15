@@ -1,0 +1,18 @@
+# Optional part for repositories that lint staged web files with a
+# `mise run lint:file -- <files>` task. Load it after lefthook/base.yml.
+# `agent-workflow-lint-staged` replaces the consumer's failing marker of the
+# same name, as in lefthook/base.yml.
+
+pre-commit:
+  commands:
+    agent-workflow-lint-staged:
+      run: |
+        loaded="{agent_workflow_version}"
+        pinned="{agent_workflow_ref}"
+        if [ "$loaded" != "$pinned" ]; then
+          echo "error: lefthook.yml pins agent-workflow $pinned, but lefthook loaded the shared parts from $loaded. Run 'lefthook install' with network access, then retry." >&2
+          exit 1
+        fi
+    lint-staged:
+      glob: '*.{js,ts,svelte,json,css,html,md,yml,yaml}'
+      run: mise run lint:file -- {staged_files}
