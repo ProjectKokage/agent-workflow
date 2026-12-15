@@ -3,10 +3,11 @@
 App Store Connect and Google Play Developer API.
 
 Uses the Python 3 standard library, Pillow, and the system `openssl` CLI (for
-ES256 and RS256 JWT signing). Store rules (field limits, image sizes, terms
-Google Play refuses) live here; each app's own rules (retired terms, phrases
-its privacy answers rule out, its locales, its copyright holder) live in the
-app's `store/listing_rules.json`.
+ES256 and RS256 JWT signing). Store rules (field limits, App Store Guideline
+2.3.7 metadata and caption checks, image sizes, terms Google Play refuses) live
+here; each app's own rules (retired terms, phrases its privacy answers rule
+out, its locales, its copyright holder) live in the app's
+`store/listing_rules.json`.
 """
 
 from __future__ import annotations
@@ -35,10 +36,20 @@ from typing import Any, Callable
 
 from PIL import Image
 
-from store_listing.app_store_policy import (
-    APP_STORE_PRICE_FORBIDDEN_FIELDS,
-    find_app_store_price_reference,
-)
+try:
+    from store_listing.app_store_policy import (
+        APP_STORE_PRICE_FORBIDDEN_FIELDS,
+        find_app_store_price_reference,
+        join_caption_lines,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "store_listing":
+        raise
+    from app_store_policy import (  # type: ignore[import-not-found,no-redef]
+        APP_STORE_PRICE_FORBIDDEN_FIELDS,
+        find_app_store_price_reference,
+        join_caption_lines,
+    )
 
 APP_STORE_MANAGED_DISPLAY_TYPES = ("APP_IPHONE_61", "APP_IPAD_PRO_3GEN_129")
 APP_STORE_ALLOWED_DIMENSIONS: dict[str, tuple[tuple[int, int], ...]] = {
@@ -1100,7 +1111,7 @@ def load_and_validate_bundle(
 
     if store in ("all", "app-store"):
         captions_path = bundle_dir / "captions.json"
-        if captions_path.is_file():
+        if captions_path.exists() or captions_path.is_symlink():
             try:
                 captions_doc = _load_json_object_file(captions_path)
             except StoreSyncError as e:
@@ -1112,24 +1123,38 @@ def load_and_validate_bundle(
                         f"INVALID CAPTIONS in {captions_path.name}: expected 'captions' object"
                     )
                 else:
-                    for loc, loc_map in raw_captions.items():
-                        if loc not in rules.locales:
-                            continue
-                        if not isinstance(loc_map, dict):
+                    unknown_locs = sorted(set(raw_captions) - set(LOCALE_KEYS))
+                    if unknown_locs:
+                        errors.append(
+                            f"INVALID CAPTIONS in {captions_path.name}: "
+                            f"unknown locale key(s) {unknown_locs} (expected {list(LOCALE_KEYS)})"
+                        )
+                    matched_locales = [loc for loc in rules.locales if loc in raw_captions]
+                    if not matched_locales:
+                        errors.append(
+                            f"INVALID CAPTIONS in {captions_path.name}: "
+                            f"no captions found for configured locales {list(rules.locales)}"
+                        )
+                    for loc in matched_locales:
+                        loc_map = raw_captions[loc]
+                        if not isinstance(loc_map, dict) or not loc_map:
                             errors.append(
-                                f"INVALID CAPTIONS in {captions_path.name}: captions[{loc}] must be an object"
+                                f"INVALID CAPTIONS in {captions_path.name}: "
+                                f"captions[{loc}] must be a non-empty object"
                             )
                             continue
                         for slot, slot_lines in loc_map.items():
-                            if not isinstance(slot_lines, list) or not all(
-                                isinstance(line, str) for line in slot_lines
+                            if (
+                                not isinstance(slot_lines, list)
+                                or not slot_lines
+                                or not all(isinstance(line, str) and line.strip() for line in slot_lines)
                             ):
                                 errors.append(
                                     f"INVALID CAPTIONS in {captions_path.name}: "
-                                    f"captions[{loc}][{slot}] must be a list of strings"
+                                    f"captions[{loc}][{slot}] must be a non-empty list of non-empty strings"
                                 )
                                 continue
-                            price_ref = find_app_store_price_reference(" ".join(slot_lines))
+                            price_ref = find_app_store_price_reference(join_caption_lines(slot_lines))
                             if price_ref:
                                 errors.append(
                                     f"APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE '{price_ref}' "

@@ -8,35 +8,57 @@ discounted services—in App Store metadata outside the app description
 from __future__ import annotations
 
 import re
+import unicodedata
 
 APP_STORE_PRICE_FORBIDDEN_FIELDS = frozenset(
     {"name", "subtitle", "keywords", "promotionalText"}
 )
 
+_DASH_CHARS = r"\-\u2010-\u2015\u2212"
+_LINE_WRAP_HYPHEN_RE = re.compile(rf"([{_DASH_CHARS}])\s+")
+_AMOUNT = r"\d+(?:,\d{3})*(?:\.\d+)?"
+_CURRENCY_CODES = r"(?:USD|JPY|CNY|TWD|HKD|EUR|GBP)"
+
 APP_STORE_PRICE_REFERENCE_RE = re.compile(
     r"(?:"
     # Japanese free / discount / yen references
-    r"無料|(?<![ァ-ヶー])タダ(?![ァ-ヶー])|割引|値引き|半額|セール(?![ァ-ヶー])|キャンペーン価格"
-    r"|\d+(?:[,，]\d{3})*(?:\.\d+)?\s*円"
-    # Chinese (Simplified & Traditional) free / discount / zero-yuan references
-    r"|免费|免費|限免|免付费|免付費|折扣|打折|优惠价|優惠價|特价|特價|促销价|促銷價|半价|半價|[0０零]\s*元"
-    # English free / discount / sale references (allows hyphenated -free compounds such as ad-free, hands-free)
-    r"|(?<![A-Za-z\-\u2010\u2011])free(?![A-Za-z])"
+    r"無料|無償|(?<![ァ-ヶー])タダ(?![ァ-ヶー])|ゼロ円"
+    r"|割引|値引き|値下げ|半額|特価|特別価格|限定価格|キャンペーン価格"
+    r"|セール(?![ァ-ヶー])"
+    rf"|(?<!\d){_AMOUNT}\s*円"
+    # Chinese (Simplified & Traditional) free / discount / yuan references
+    r"|免费|免費|限免|免付费|免付費"
+    r"|折扣|打折|(?<!\d)[1-9](?:\.\d|[1-9])?\s*折(?![りれるっ])"
+    r"|优惠价|優惠價|限时优惠|限時優惠|特价|特價|特惠|促销价|促銷價|半价|半價"
+    rf"|(?<!\d)(?:{_AMOUNT}|零)\s*元(?!(?:年|旦|素|配置|一次|二次|方程))"
+    # English free / discount / sale / zero-cost references
+    rf"|(?<![A-Za-z])(?:cost|fee|charge)[{_DASH_CHARS}\s]+free(?![A-Za-z])"
+    rf"|(?<![A-Za-z{_DASH_CHARS}])free(?![A-Za-z])"
+    rf"(?![{_DASH_CHARS}\s]+(?:form|text|response|hand|standing|flowing)(?![A-Za-z]))"
+    r"(?!\s+up(?![A-Za-z]))"
+    r"|(?<![A-Za-z])free(?:mium|ware)(?![A-Za-z])"
     r"|(?<![A-Za-z])discount(?:ed|s)?(?![A-Za-z])"
-    r"|(?<![A-Za-z])(?:on|for)\s+sale(?![A-Za-z])"
-    r"|(?<![A-Za-z])(?:no|zero)\s+cost(?![A-Za-z])"
+    r"|(?<![A-Za-z])(?<!point of )sale(?![A-Za-z])"
+    rf"|(?<![A-Za-z])(?:no|zero)[{_DASH_CHARS}\s]+(?:cost|charge|fee)(?![A-Za-z])"
     # Percent-off discounts (EN & JA; avoids 100% offline / 100%オフライン)
-    r"|\d+\s*[%％]\s*(?:off(?![A-Za-z])|オフ(?![ァ-ヶー]))"
-    # Explicit currency amounts
-    r"|[¥￥$€£]\s*\d"
-    r"|(?<![A-Za-z])(?:USD|JPY|CNY|TWD|HKD|EUR|GBP)\s*\d"
-    r"|\d+(?:[,，]\d{3})*(?:\.\d+)?\s*(?:USD|JPY|CNY|TWD|HKD|EUR|GBP)(?![A-Za-z])"
+    rf"|(?<!\d)\d+\s*%[{_DASH_CHARS}\s]*(?:off(?![A-Za-z])|オフ(?![ァ-ヶー]))"
+    # Explicit currency amounts (leading or trailing symbol / ISO code)
+    rf"|[¥$€£]\s*(?:{_AMOUNT}|\.\d+)"
+    rf"|(?<!\d){_AMOUNT}\s*[¥$€£]"
+    rf"|(?<![A-Za-z]){_CURRENCY_CODES}\s*{_AMOUNT}"
+    rf"|(?<!\d){_AMOUNT}\s*{_CURRENCY_CODES}(?![A-Za-z])"
     r")",
     re.IGNORECASE,
 )
 
 
+def join_caption_lines(lines: list[str]) -> str:
+    """Join multi-line screenshot captions while keeping line-wrapped hyphens intact."""
+    return _LINE_WRAP_HYPHEN_RE.sub(r"\1", " ".join(lines))
+
+
 def find_app_store_price_reference(text: str) -> str | None:
     """Return the first Guideline 2.3.7 price/free/discount match in text, or None."""
-    match = APP_STORE_PRICE_REFERENCE_RE.search(text)
+    normalized = unicodedata.normalize("NFKC", text)
+    match = APP_STORE_PRICE_REFERENCE_RE.search(normalized)
     return match.group(0) if match else None

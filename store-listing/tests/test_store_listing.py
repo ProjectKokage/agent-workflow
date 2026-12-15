@@ -2643,41 +2643,74 @@ class StoreListingUnitTests(unittest.TestCase):
                 self.assertEqual(cs.resolve_caption_font("en", root, style), (real_font, 0))
 
     def test_app_store_guideline_237_price_and_free_reference_checks(self) -> None:
-        # Must flag price, free, and discount terms across JA, EN, ZH-Hans, ZH-Hant, and currencies.
-        for bad in (
-            "無料の過去問演習・解説とAI記述採点",
-            "すべて無料・ログイン不要",
-            "タダで使える学習アプリ",
-            "期間限定割引",
-            "半額キャンペーン",
-            "サマーセール",
-            "500円から",
-            "1,500円",
-            "０円スタート",
-            "30%オフ",
-            "Free offline AI on your device",
-            "Chat free offline",
-            "Start your free-trial today",
-            "Discounted study packs",
-            "Now on sale",
-            "50% off this week",
-            "Included at no cost",
-            "Only $4.99",
-            "USD 5 pack",
-            "500 JPY",
-            "本地 AI 免费离线运行",
-            "本機 AI 免費離線執行",
-            "今日限免",
-            "限时折扣",
-            "优惠价体验",
-            "優惠價體驗",
-            "0元体验",
-            "零元開始",
+        # Must flag price, free, and discount terms across JA, EN, ZH-Hans, ZH-Hant,
+        # fullwidth variants, and currencies, returning the full matched token.
+        for bad, expected in (
+            ("無料の過去問演習・解説とAI記述採点", "無料"),
+            ("すべて無料・ログイン不要", "無料"),
+            ("無償で利用できます", "無償"),
+            ("タダで使える学習アプリ", "タダ"),
+            ("ゼロ円ではじめる", "ゼロ円"),
+            ("期間限定割引", "割引"),
+            ("大幅値下げ実施中", "値下げ"),
+            ("特別価格でご提供", "特別価格"),
+            ("特価セール", "特価"),
+            ("半額キャンペーン", "半額"),
+            ("サマーセール", "セール"),
+            ("500円から", "500円"),
+            ("1,500円", "1,500円"),
+            ("０円スタート", "0円"),
+            ("30%オフ", "30%オフ"),
+            ("Free offline AI on your device", "Free"),
+            ("Ｆｒｅｅ offline AI", "Free"),
+            ("Chat free offline", "free"),
+            ("Start your free-trial today", "free"),
+            ("Cost-free local AI", "Cost-free"),
+            ("Fee-free study", "Fee-free"),
+            ("Freemium study plan", "Freemium"),
+            ("Freeware utility", "Freeware"),
+            ("Discounted study packs", "Discounted"),
+            ("Now on sale", "sale"),
+            ("Summer sale event", "sale"),
+            ("study,sale,notes", "sale"),
+            ("50% off this week", "50% off"),
+            ("50%-off launch offer", "50%-off"),
+            ("５０％ＯＦＦ", "50%OFF"),
+            ("Included at no cost", "no cost"),
+            ("Zero-cost local mode", "Zero-cost"),
+            ("No-cost flashcards", "No-cost"),
+            ("Available at no charge", "no charge"),
+            ("Only $4.99", "$4.99"),
+            ("Only ＄4.99", "$4.99"),
+            ("Just $.99 today", "$.99"),
+            ("Pack 4.99€", "4.99€"),
+            ("Pack 500¥", "500¥"),
+            ("Pack 5$", "5$"),
+            ("￥1,500", "¥1,500"),
+            ("USD 49.99 pack", "USD 49.99"),
+            ("５００ ＪＰＹ", "500 JPY"),
+            ("本地 AI 免费离线运行", "免费"),
+            ("本機 AI 免費離線執行", "免費"),
+            ("今日限免", "限免"),
+            ("限时折扣", "折扣"),
+            ("限时8折", "8折"),
+            ("全场7.5折", "7.5折"),
+            ("85折入手", "85折"),
+            ("限时优惠开启", "限时优惠"),
+            ("限時優惠進行中", "限時優惠"),
+            ("特惠活动", "特惠"),
+            ("优惠价体验", "优惠价"),
+            ("優惠價體驗", "優惠價"),
+            ("0元体验", "0元"),
+            ("零元開始", "零元"),
+            ("仅需6元", "6元"),
+            ("9.9元解锁", "9.9元"),
+            ("新台幣 199 元", "199 元"),
         ):
             with self.subTest(bad=bad):
-                self.assertIsNotNone(asp.find_app_store_price_reference(bad))
+                self.assertEqual(asp.find_app_store_price_reference(bad), expected)
 
-        # Must not false-positive on compound adjectives or unrelated substrings.
+        # Must not false-positive on compound adjectives, dates, math terms, or unrelated substrings.
         for ok in (
             "過去問演習・AI解説と午後記述採点",
             "データダウンロード対応",
@@ -2685,13 +2718,31 @@ class StoreListingUnitTests(unittest.TestCase):
             "100%オフライン動作",
             "100% offline on your device",
             "Ad-free and hands-free voice chat",
+            "Ad–free and Hands−free voice chat",
             "Distraction-free reading mode",
+            "Free-form AI chat",
+            "Free-text meal logging",
+            "Free-response exam grading",
+            "Free up storage space",
             "Freedom to choose local or cloud",
             "Sales report and wholesale tracker",
-            "3次元グラフィックと1元配置",
+            "Point of sale terminal guide",
+            "2020元旦アップデート",
+            "2020元年記念",
+            "10元素一覧",
+            "3次元グラフィックと1元配置・10元配置",
+            "3折りパンフレット読み取り",
         ):
             with self.subTest(ok=ok):
                 self.assertIsNone(asp.find_app_store_price_reference(ok))
+
+        # Line-wrapped hyphenated -free compounds stay intact when joined.
+        self.assertIsNone(
+            asp.find_app_store_price_reference(asp.join_caption_lines(["Ad-", "free reading"]))
+        )
+        self.assertIsNone(
+            asp.find_app_store_price_reference(asp.join_caption_lines(["Hands-", "free voice chat"]))
+        )
 
         cfg = make_test_config()
         with tempfile.TemporaryDirectory() as td:
@@ -2749,7 +2800,7 @@ class StoreListingUnitTests(unittest.TestCase):
                 "feature_captions": {"ja": ["無料解説つき機能カード"], "en": ["Free Play feature graphic"]},
                 "captions": {
                     "ja": {"01_home": ["データダウンロード対応", "100%オフライン演習"]},
-                    "en": {"01_home": ["Hands-free and ad-free", "local study flow"]},
+                    "en": {"01_home": ["Hands-", "free and ad-free study"]},
                 },
             }
             captions_path.write_text(json.dumps(clean_captions, ensure_ascii=False), encoding="utf-8")
@@ -2786,12 +2837,98 @@ class StoreListingUnitTests(unittest.TestCase):
             self.assertIn("captions[ja][01_home]", str(comp_ctx.exception))
             self.assertIn("captions[en][01_home]", str(comp_ctx.exception))
 
-            # Malformed captions.json fails closed during App Store validation.
+            # Fail-closed captions.json structure, unknown locales, locale mismatch, and symlink/dir checks.
+            for bad_doc, expected_err in (
+                ({"captions": "not-a-dict"}, "expected 'captions' object"),
+                ({"captions": {}}, "no captions found for configured locales"),
+                ({"captions": {"ja-JP": {"01_home": ["すべて無料"]}}}, "unknown locale key"),
+                ({"captions": {"ja": {}}}, "must be a non-empty object"),
+                ({"captions": {"ja": {"01_home": []}}}, "must be a non-empty list"),
+                ({"captions": {"ja": {"01_home": ["   "]}}}, "must be a non-empty list"),
+                ({"captions": {"ja": {"01_home": [123]}}}, "must be a non-empty list"),
+            ):
+                captions_path.write_text(json.dumps(bad_doc, ensure_ascii=False), encoding="utf-8")
+                with self.subTest(bad_doc=bad_doc), self.assertRaisesRegex(ssl.StoreSyncError, expected_err):
+                    ssl.load_and_validate_bundle(
+                        bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                    )
+
+            # Complete locale mismatch against rules.locales fails closed.
+            captions_path.write_text(
+                json.dumps({"captions": {"en": {"01_home": ["Clean caption"]}}}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ssl.StoreSyncError, "no captions found for configured locales"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir,
+                    config=cfg,
+                    expected_version="2.0.0",
+                    store="app-store",
+                    rules=ssl.ListingRules(locales=("ja",)),
+                )
+
+            # Malformed JSON, dangling symlink, and directory at captions.json all fail closed.
             captions_path.write_text("{broken json", encoding="utf-8")
             with self.assertRaisesRegex(ssl.StoreSyncError, "Malformed JSON"):
                 ssl.load_and_validate_bundle(
                     bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
                 )
+            captions_path.unlink()
+            captions_path.symlink_to(root / "does-not-exist.json")
+            with self.assertRaisesRegex(ssl.StoreSyncError, "Failed to read"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
+            captions_path.unlink()
+            captions_path.mkdir()
+            with self.assertRaisesRegex(ssl.StoreSyncError, "Failed to read"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
+
+            # build_bundle rejects violating captions atomically without overwriting existing outputs.
+            comp_bundle = root / "compose_atomic"
+            write_compose_raws(comp_bundle, "iphone", ("ja",), ("01_home",))
+            icon = comp_bundle / "icon.png"
+            Image.new("RGB", (128, 128)).save(icon)
+            comp_caps = comp_bundle / "captions.json"
+            style = cs.ComposeStyle(archive_prefix="example", default_wordmark="Example",
+                                    fonts={"fallback": find_test_font()})
+            comp_caps.write_text(json.dumps({
+                "slots": ["01_home"],
+                "wordmarks": {"ja": "テスト"},
+                "captions": {"ja": {"01_home": ["過去問を", "毎日演習"]}},
+            }, ensure_ascii=False), encoding="utf-8")
+            cs.build_bundle(
+                bundle_dir=comp_bundle, captions_path=comp_caps, icon_path=icon,
+                repo_root=comp_bundle, style=style,
+            )
+            sentinel = comp_bundle / "upload/App Store/iPhone 6.3 inch - Japanese/1.png"
+            before = sentinel.read_bytes()
+            comp_caps.write_text(json.dumps({
+                "slots": ["01_home"],
+                "wordmarks": {"ja": "テスト"},
+                "captions": {"ja": {"01_home": ["すべて無料"]}},
+            }, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Guideline 2.3.7"):
+                cs.build_bundle(
+                    bundle_dir=comp_bundle, captions_path=comp_caps, icon_path=icon,
+                    repo_root=comp_bundle, style=style,
+                )
+            self.assertEqual(sentinel.read_bytes(), before)
+
+        # Direct script invocation works without PYTHONPATH pointing at src/.
+        src_dir = Path(ssl.__file__).resolve().parent
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        for script_name in ("sync_store_listing.py", "compose_screenshots.py"):
+            res = subprocess.run(
+                [sys.executable, str(src_dir / script_name), "--help"],
+                cwd=str(src_dir.parent.parent),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":

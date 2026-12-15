@@ -40,7 +40,18 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from store_listing.app_store_policy import find_app_store_price_reference
+try:
+    from store_listing.app_store_policy import (
+        find_app_store_price_reference,
+        join_caption_lines,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "store_listing":
+        raise
+    from app_store_policy import (  # type: ignore[import-not-found,no-redef]
+        find_app_store_price_reference,
+        join_caption_lines,
+    )
 
 Color = tuple[int, int, int]
 # A font file, or a font file and its face index inside a collection (.ttc).
@@ -934,7 +945,7 @@ def load_captions(captions_path: Path, style: ComposeStyle = ComposeStyle()) -> 
                 raise ValueError(f"Missing caption lines for locale={loc}, slot={slot}")
             lines = _caption_lines(loc_map[slot], context=f"captions[{loc}][{slot}]")
             captions[loc][slot] = lines
-            price_ref = find_app_store_price_reference(" ".join(lines))
+            price_ref = find_app_store_price_reference(join_caption_lines(lines))
             if price_ref:
                 price_violations.append(f"captions[{loc}][{slot}] ({price_ref!r})")
     if price_violations:
