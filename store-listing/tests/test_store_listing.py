@@ -24,6 +24,7 @@ from typing import Any
 
 from PIL import Image
 
+from store_listing import app_store_policy as asp
 from store_listing import compose_screenshots as cs
 from store_listing import sync_store_listing as ssl
 
@@ -193,7 +194,7 @@ Kokage - 测试标题
 **推广文本** ({n}/170)
 
 ```
-在设备上离线免费，或使用 Kokage Cloud 即刻开聊。
+在设备上本地离线运行，或使用 Kokage Cloud 即刻开聊。
 ```
 
 **描述** ({n}/4000)
@@ -232,7 +233,7 @@ Kokage - 測試標題
 **宣傳文字** ({n}/170)
 
 ```
-在裝置上離線免費，或使用 Kokage Cloud 即刻開聊。
+在裝置上本機離線執行，或使用 Kokage Cloud 即刻開聊。
 ```
 
 **描述** ({n}/4000)
@@ -2640,6 +2641,157 @@ class StoreListingUnitTests(unittest.TestCase):
                 os.environ["CAPTION_FONT_INDEX"] = "0"
                 os.environ["CAPTION_FONT_INDEX_EN"] = "999"
                 self.assertEqual(cs.resolve_caption_font("en", root, style), (real_font, 0))
+
+    def test_app_store_guideline_237_price_and_free_reference_checks(self) -> None:
+        # Must flag price, free, and discount terms across JA, EN, ZH-Hans, ZH-Hant, and currencies.
+        for bad in (
+            "無料の過去問演習・解説とAI記述採点",
+            "すべて無料・ログイン不要",
+            "タダで使える学習アプリ",
+            "期間限定割引",
+            "半額キャンペーン",
+            "サマーセール",
+            "500円から",
+            "1,500円",
+            "０円スタート",
+            "30%オフ",
+            "Free offline AI on your device",
+            "Chat free offline",
+            "Start your free-trial today",
+            "Discounted study packs",
+            "Now on sale",
+            "50% off this week",
+            "Included at no cost",
+            "Only $4.99",
+            "USD 5 pack",
+            "500 JPY",
+            "本地 AI 免费离线运行",
+            "本機 AI 免費離線執行",
+            "今日限免",
+            "限时折扣",
+            "优惠价体验",
+            "優惠價體驗",
+            "0元体验",
+            "零元開始",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNotNone(asp.find_app_store_price_reference(bad))
+
+        # Must not false-positive on compound adjectives or unrelated substrings.
+        for ok in (
+            "過去問演習・AI解説と午後記述採点",
+            "データダウンロード対応",
+            "セールスエンジニア試験対策",
+            "100%オフライン動作",
+            "100% offline on your device",
+            "Ad-free and hands-free voice chat",
+            "Distraction-free reading mode",
+            "Freedom to choose local or cloud",
+            "Sales report and wholesale tracker",
+            "3次元グラフィックと1元配置",
+        ):
+            with self.subTest(ok=ok):
+                self.assertIsNone(asp.find_app_store_price_reference(ok))
+
+        cfg = make_test_config()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = populate_synthetic_bundle(root, version="2.0.0")
+            listing = bundle_dir / "listing_copy.md"
+            base_text = listing.read_text(encoding="utf-8")
+
+            # Free/price wording is allowed in App Store Description, What's New, and Google Play fields.
+            allowed_text = (
+                base_text
+                .replace(
+                    "こかげは3DのAIキャラクターと会話できるアプリです。",
+                    "問題演習とAI解説はすべて無料。アプリ内課金は500円からです。",
+                )
+                .replace(
+                    "Fresh update for 2.0.0.",
+                    "Free offline study mode and $0 starter notes.",
+                )
+                .replace(
+                    "端末内でもクラウドでも声で話せる3DのAIキャラクター。",
+                    "無料解説つき。端末内でもクラウドでも声で話せる。",
+                )
+            )
+            listing.write_text(allowed_text, encoding="utf-8")
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0"
+            )
+
+            # Rejects price/free wording in App Store name, subtitle, keywords, and promotional text.
+            for old, new, field_label in (
+                ("こかげ - テスト", "無料のテストアプリ", "名前"),
+                ("端末内でもクラウドでも", "無料の過去問演習・解説とAI記述採点", "サブタイトル"),
+                ("avatar,VRM,anime,offline", "avatar,free,anime,offline", "Keywords"),
+                (
+                    "Talk with a 3D AI character offline or on Kokage Cloud.",
+                    "Chat free offline or on Kokage Cloud.",
+                    "Promotional text",
+                ),
+            ):
+                listing.write_text(base_text.replace(old, new, 1), encoding="utf-8")
+                with self.subTest(field=field_label), self.assertRaises(ssl.StoreSyncError) as ctx:
+                    ssl.load_and_validate_bundle(
+                        bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0"
+                    )
+                self.assertIn("APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE", str(ctx.exception))
+                self.assertIn(field_label, str(ctx.exception))
+
+            # Restore clean listing_copy.md and test bundle captions.json enforcement in sync & compose.
+            listing.write_text(base_text, encoding="utf-8")
+            captions_path = bundle_dir / "captions.json"
+            clean_captions = {
+                "slots": ["01_home"],
+                "wordmarks": {"ja": "テスト", "en": "Test"},
+                "feature_captions": {"ja": ["無料解説つき機能カード"], "en": ["Free Play feature graphic"]},
+                "captions": {
+                    "ja": {"01_home": ["データダウンロード対応", "100%オフライン演習"]},
+                    "en": {"01_home": ["Hands-free and ad-free", "local study flow"]},
+                },
+            }
+            captions_path.write_text(json.dumps(clean_captions, ensure_ascii=False), encoding="utf-8")
+            # Play-only feature_captions may mention 無料/Free; clean screenshot captions pass both tools.
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0"
+            )
+            cs.load_captions(captions_path)
+
+            # Violating screenshot captions fail both store-listing-sync (app-store/all) and compose.
+            bad_captions = {
+                **clean_captions,
+                "captions": {
+                    "ja": {"01_home": ["選択肢ごとの詳しいAI解説が", "すべて無料・ログイン不要"]},
+                    "en": {"01_home": ["Study pack now on", "sale today"]},
+                },
+            }
+            captions_path.write_text(json.dumps(bad_captions, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(ssl.StoreSyncError) as sync_ctx:
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
+            self.assertIn("captions[ja][01_home]", str(sync_ctx.exception))
+            self.assertIn("captions[en][01_home]", str(sync_ctx.exception))
+
+            # Google Play-only sync does not enforce App Store Guideline 2.3.7 on captions.json.
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="google-play"
+            )
+
+            with self.assertRaises(ValueError) as comp_ctx:
+                cs.load_captions(captions_path)
+            self.assertIn("Guideline 2.3.7", str(comp_ctx.exception))
+            self.assertIn("captions[ja][01_home]", str(comp_ctx.exception))
+            self.assertIn("captions[en][01_home]", str(comp_ctx.exception))
+
+            # Malformed captions.json fails closed during App Store validation.
+            captions_path.write_text("{broken json", encoding="utf-8")
+            with self.assertRaisesRegex(ssl.StoreSyncError, "Malformed JSON"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
 
 
 if __name__ == "__main__":

@@ -35,6 +35,11 @@ from typing import Any, Callable
 
 from PIL import Image
 
+from store_listing.app_store_policy import (
+    APP_STORE_PRICE_FORBIDDEN_FIELDS,
+    find_app_store_price_reference,
+)
+
 APP_STORE_MANAGED_DISPLAY_TYPES = ("APP_IPHONE_61", "APP_IPAD_PRO_3GEN_129")
 APP_STORE_ALLOWED_DIMENSIONS: dict[str, tuple[tuple[int, int], ...]] = {
     "APP_IPHONE_61": ((1206, 2622), (1179, 2556)),
@@ -908,6 +913,7 @@ def load_and_validate_bundle(
         *,
         is_google_play: bool,
         is_keywords: bool,
+        forbid_app_store_price: bool = False,
     ) -> None:
         if not value.strip():
             errors.append(f"EMPTY FIELD [{section}] {label}")
@@ -950,6 +956,12 @@ def load_and_validate_bundle(
                 errors.append(f"SPACE AFTER COMMA in [{section}] {label}")
             if re.search(r"[;；、，\r\n]", value) or "" in value.split(","):
                 errors.append(f"INVALID KEYWORD SEPARATOR in [{section}] {label}: use ASCII commas between keywords")
+        if forbid_app_store_price:
+            price_ref = find_app_store_price_reference(value)
+            if price_ref:
+                errors.append(
+                    f"APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE '{price_ref}' in [{section}] {label}"
+                )
         for pattern in rules.forbidden_patterns:
             if pattern.regex.search(value):
                 errors.append(f"{pattern.label} in [{section}] {label}")
@@ -1026,6 +1038,7 @@ def load_and_validate_bundle(
                             APP_STORE_FIELD_LIMITS[key],
                             is_google_play=False,
                             is_keywords=(key == "keywords"),
+                            forbid_app_store_price=(key in APP_STORE_PRICE_FORBIDDEN_FIELDS),
                         )
                         fields[key] = val
                 wn = find_prefix(sec, items, spec["whats_new_prefix"])
@@ -1084,6 +1097,44 @@ def load_and_validate_bundle(
                         screenshots=shots_by_type,
                     )
                 )
+
+    if store in ("all", "app-store"):
+        captions_path = bundle_dir / "captions.json"
+        if captions_path.is_file():
+            try:
+                captions_doc = _load_json_object_file(captions_path)
+            except StoreSyncError as e:
+                errors.append(str(e))
+            else:
+                raw_captions = captions_doc.get("captions")
+                if not isinstance(raw_captions, dict):
+                    errors.append(
+                        f"INVALID CAPTIONS in {captions_path.name}: expected 'captions' object"
+                    )
+                else:
+                    for loc, loc_map in raw_captions.items():
+                        if loc not in rules.locales:
+                            continue
+                        if not isinstance(loc_map, dict):
+                            errors.append(
+                                f"INVALID CAPTIONS in {captions_path.name}: captions[{loc}] must be an object"
+                            )
+                            continue
+                        for slot, slot_lines in loc_map.items():
+                            if not isinstance(slot_lines, list) or not all(
+                                isinstance(line, str) for line in slot_lines
+                            ):
+                                errors.append(
+                                    f"INVALID CAPTIONS in {captions_path.name}: "
+                                    f"captions[{loc}][{slot}] must be a list of strings"
+                                )
+                                continue
+                            price_ref = find_app_store_price_reference(" ".join(slot_lines))
+                            if price_ref:
+                                errors.append(
+                                    f"APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE '{price_ref}' "
+                                    f"in [{captions_path.name}] captions[{loc}][{slot}]"
+                                )
 
     if store in ("all", "google-play"):
         for spec in GOOGLE_PLAY_LOCALE_SPECS:

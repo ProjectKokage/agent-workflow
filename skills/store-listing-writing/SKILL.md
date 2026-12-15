@@ -1,10 +1,12 @@
 ---
 name: store-listing-writing
 description: >-
-  Write or revise App Store and Google Play listing copy and release notes in
-  Japanese, English and Chinese: tone, store-specific scope, privacy claims,
-  the listing_copy.md format and the offline check. Use for any store listing,
-  subtitle, keywords, promotional text or "What's New" text.
+  Write or revise App Store and Google Play listing copy, screenshot captions
+  and release notes in Japanese, English and Chinese: tone, store-specific
+  scope, privacy claims, App Store Guideline 2.3.7 metadata rules, the
+  listing_copy.md format and the offline check. Use for any store listing,
+  subtitle, keywords, promotional text, screenshot captions (captions.json) or
+  "What's New" text.
 ---
 
 # Store listing writing
@@ -68,6 +70,13 @@ does.
   precisely what is and is not sent.
 - **Numbers the server decides stay out**, such as free credit amounts and
   prices. Describe the mechanism instead.
+- **No pricing, "free", or discount references in App Store metadata or
+  screenshots (Guideline 2.3.7).** Never put prices, currency amounts, "free"
+  (`無料`, `Free`, `免费`, `免費`), or discount/sale terms (`割引`, `セール`,
+  `discount`, `sale`, `半額`, `限免`, `优惠价`) in App Store Name, Subtitle,
+  Keywords, Promotional text, or screenshot captions (`captions.json`). Explain
+  free tiers or pricing strictly in the App Store **Description** (`説明` /
+  `Description` / `描述`).
 - **Brand and service names stay as the app's guide spells them** in every
   language.
 - **AI apps say that replies can be inaccurate or objectionable** and how to
@@ -134,6 +143,10 @@ break:
   Separate them with ASCII commas and no spaces. Don't repeat words already
   in the name or subtitle.
 - **Promotional text** can change without a release; put time-bound news
-  there rather than in the description.
+  there rather than in the description, without price, "free" or discount
+  references.
+- **Screenshot captions (`captions.json`)** are rendered onto App Store
+  screenshots, so Guideline 2.3.7 applies to them too: avoid `無料` / `Free` /
+  `免费` / `免費` and any price or discount phrasing.
 - **Release notes** are grouped as new features, improvements and fixes.
   Google Play allows 500 characters.

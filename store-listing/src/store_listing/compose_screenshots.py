@@ -40,6 +40,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from store_listing.app_store_policy import find_app_store_price_reference
+
 Color = tuple[int, int, int]
 # A font file, or a font file and its face index inside a collection (.ttc).
 FontRef = str | tuple[str, int]
@@ -921,6 +923,7 @@ def load_captions(captions_path: Path, style: ComposeStyle = ComposeStyle()) -> 
     if not locales:
         raise ValueError(f"captions.json has no supported locales: {captions_path}")
     captions: dict[str, dict[str, list[str]]] = {}
+    price_violations: list[str] = []
     for loc in locales:
         loc_map = raw_captions[loc]
         if not isinstance(loc_map, dict):
@@ -929,7 +932,17 @@ def load_captions(captions_path: Path, style: ComposeStyle = ComposeStyle()) -> 
         for slot in slots:
             if slot not in loc_map:
                 raise ValueError(f"Missing caption lines for locale={loc}, slot={slot}")
-            captions[loc][slot] = _caption_lines(loc_map[slot], context=f"captions[{loc}][{slot}]")
+            lines = _caption_lines(loc_map[slot], context=f"captions[{loc}][{slot}]")
+            captions[loc][slot] = lines
+            price_ref = find_app_store_price_reference(" ".join(lines))
+            if price_ref:
+                price_violations.append(f"captions[{loc}][{slot}] ({price_ref!r})")
+    if price_violations:
+        joined = ", ".join(price_violations)
+        raise ValueError(
+            "App Store Guideline 2.3.7 forbids price/free references in screenshot captions "
+            f"in {captions_path}: {joined}; describe pricing or free features in the app description instead"
+        )
 
     def locale_map(key: str) -> dict[str, Any]:
         value = spec.get(key, {})
