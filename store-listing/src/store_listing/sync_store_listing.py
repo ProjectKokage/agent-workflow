@@ -36,15 +36,13 @@ from typing import Any, Callable
 
 from PIL import Image
 
-try:
-    from store_listing.app_store_policy import (
+if __package__:
+    from .app_store_policy import (
         APP_STORE_PRICE_FORBIDDEN_FIELDS,
         find_app_store_price_reference,
         join_caption_lines,
     )
-except ModuleNotFoundError as exc:
-    if exc.name != "store_listing":
-        raise
+else:
     from app_store_policy import (  # type: ignore[import-not-found,no-redef]
         APP_STORE_PRICE_FORBIDDEN_FIELDS,
         find_app_store_price_reference,

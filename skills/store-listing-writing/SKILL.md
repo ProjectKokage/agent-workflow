@@ -146,7 +146,8 @@ break:
   there rather than in the description, without price, "free" or discount
   references.
 - **Screenshot captions (`captions.json`)** are rendered onto App Store
-  screenshots, so Guideline 2.3.7 applies to them too: avoid `無料` / `Free` /
-  `免费` / `免費` and any price or discount phrasing.
+  screenshots, so Guideline 2.3.7 applies to `captions` too: avoid `無料` /
+  `Free` / `免费` / `免費` and any price or discount phrasing. Google Play-only
+  `feature_captions` are exempt from this App Store rule.
 - **Release notes** are grouped as new features, improvements and fixes.
   Google Play allows 500 characters.

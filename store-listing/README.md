@@ -83,7 +83,8 @@ Every key except `schemaVersion` is optional, and unknown keys are refused.
   screenshots).** `store-listing-sync` refuses price, currency, "free"
   (`無料`, `Free`, `免费`, `免費`), and discount/sale wording in App Store
   Name, Subtitle, Keywords, Promotional text, and `BUNDLE/captions.json`
-  `captions` (when present); `store-listing-compose` refuses them in
+  `captions` (when present, for `--store all` and `--store app-store`; skipped
+  for `--store google-play`); `store-listing-compose` refuses them in
   `captions.json` `captions`. Describe pricing or free features in the App
   Store Description instead. App Store `Description` and `What's New`, Google
   Play `feature_captions`, and Google Play listing fields are exempt.

@@ -2665,6 +2665,10 @@ class StoreListingUnitTests(unittest.TestCase):
             ("Ｆｒｅｅ offline AI", "Free"),
             ("Chat free offline", "free"),
             ("Start your free-trial today", "free"),
+            ("Free up to 100 scans", "Free"),
+            ("Local AI—free on your device", "free"),
+            ("Try it free—form your habits", "free"),
+            ("-Free offline AI", "Free"),
             ("Cost-free local AI", "Cost-free"),
             ("Fee-free study", "Fee-free"),
             ("Freemium study plan", "Freemium"),
@@ -2674,12 +2678,17 @@ class StoreListingUnitTests(unittest.TestCase):
             ("Summer sale event", "sale"),
             ("study,sale,notes", "sale"),
             ("50% off this week", "50% off"),
+            ("12.5% off launch week", "12.5% off"),
             ("50%-off launch offer", "50%-off"),
             ("５０％ＯＦＦ", "50%OFF"),
             ("Included at no cost", "no cost"),
             ("Zero-cost local mode", "Zero-cost"),
             ("No-cost flashcards", "No-cost"),
             ("Available at no charge", "no charge"),
+            ("No fees, no account needed", "No fees"),
+            ("Zero fees forever", "Zero fees"),
+            ("No charges or hidden costs", "No charges"),
+            ("No costs to start", "No costs"),
             ("Only $4.99", "$4.99"),
             ("Only ＄4.99", "$4.99"),
             ("Just $.99 today", "$.99"),
@@ -2695,6 +2704,7 @@ class StoreListingUnitTests(unittest.TestCase):
             ("限时折扣", "折扣"),
             ("限时8折", "8折"),
             ("全场7.5折", "7.5折"),
+            ("限时0.5折", "0.5折"),
             ("85折入手", "85折"),
             ("限时优惠开启", "限时优惠"),
             ("限時優惠進行中", "限時優惠"),
@@ -2727,6 +2737,12 @@ class StoreListingUnitTests(unittest.TestCase):
             "Freedom to choose local or cloud",
             "Sales report and wholesale tracker",
             "Point of sale terminal guide",
+            "Point-of-sale terminal guide",
+            "Point of\nsale terminal guide",
+            "①円グラフで栄養を確認",
+            "②元のページをすぐ開ける",
+            "①元気な毎日を記録",
+            "③折線圖追蹤趨勢",
             "2020元旦アップデート",
             "2020元年記念",
             "10元素一覧",
@@ -2736,13 +2752,27 @@ class StoreListingUnitTests(unittest.TestCase):
             with self.subTest(ok=ok):
                 self.assertIsNone(asp.find_app_store_price_reference(ok))
 
-        # Line-wrapped hyphenated -free compounds stay intact when joined.
+        # Line-wrapped hyphenated -free compounds stay intact when joined,
+        # while spaced dashes and em-dashes before "free" are never collapsed into an exemption.
         self.assertIsNone(
             asp.find_app_store_price_reference(asp.join_caption_lines(["Ad-", "free reading"]))
         )
         self.assertIsNone(
             asp.find_app_store_price_reference(asp.join_caption_lines(["Hands-", "free voice chat"]))
         )
+        for bad_lines in (
+            ["Kokage - Free AI chat"],
+            ["Offline AI — free to use"],
+            ["Offline AI -", "free to use"],
+            ["Offline AI —", "free forever"],
+            ["Local AI –", "free on your device"],
+            ["- Free offline AI"],
+        ):
+            with self.subTest(bad_lines=bad_lines):
+                self.assertEqual(
+                    asp.find_app_store_price_reference(asp.join_caption_lines(bad_lines)).lower(),  # type: ignore[union-attr]
+                    "free",
+                )
 
         cfg = make_test_config()
         with tempfile.TemporaryDirectory() as td:
@@ -2916,12 +2946,26 @@ class StoreListingUnitTests(unittest.TestCase):
                 )
             self.assertEqual(sentinel.read_bytes(), before)
 
-        # Direct script invocation works without PYTHONPATH pointing at src/.
+        # Direct script invocation works even when the store_listing package is absent from sys.path
+        # (exercises the non-package sibling import branch under uv run).
         src_dir = Path(ssl.__file__).resolve().parent
         clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        runner = (
+            "import runpy, sys\n"
+            "src_dir, script = sys.argv[1], sys.argv[2]\n"
+            "class BlockPkg:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'store_listing' or name.startswith('store_listing.'):\n"
+            "            raise ModuleNotFoundError(name, name=name)\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, BlockPkg())\n"
+            "sys.path = [src_dir] + [p for p in sys.path if p != src_dir and not p.endswith('/src')]\n"
+            "sys.argv = [script, '--help']\n"
+            "runpy.run_path(script, run_name='__main__')\n"
+        )
         for script_name in ("sync_store_listing.py", "compose_screenshots.py"):
             res = subprocess.run(
-                [sys.executable, str(src_dir / script_name), "--help"],
+                [sys.executable, "-c", runner, str(src_dir), str(src_dir / script_name)],
                 cwd=str(src_dir.parent.parent),
                 env=clean_env,
                 capture_output=True,
