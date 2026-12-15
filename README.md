@@ -91,11 +91,11 @@ therefore needs network access before its first commit or push.
 
 ### Cut a version
 
-1. In one PR, set `version` in `apm.yml` and `agent_workflow_version` in
-   `lefthook/base.yml` to the new version (`0.3.0` and `v0.3.0`); `mise run test` checks
-   that they match.
-2. Push the tag (`v0.3.0`) on that PR's final commit. Do not move a tag once a repository
-   pins it.
+1. In one PR, set `version` in `apm.yml` and `release-preflight/pyproject.toml`, and
+   `agent_workflow_version` in `lefthook/base.yml`, to the new version (`0.3.0` and
+   `v0.3.0`); `mise run test` checks that they match.
+2. Push the tag (`v0.3.0`) on that PR's final commit. PRs here merge with a merge commit,
+   so that commit reaches `main` as it is. Do not move a tag once a repository pins it.
 3. In each repository, pin the commit in `mise.toml` and `apm.yml` and the tag in
    `lefthook.yml` together.
 

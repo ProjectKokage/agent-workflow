@@ -68,11 +68,13 @@ assert_pass() {
 echo "0a. Version of the shared parts"
 APM_VERSION="$(sed -n 's/^version: //p' "${REPO_DIR}/apm.yml")"
 PARTS_VERSION="$(sed -n 's/^  agent_workflow_version: //p' "${REPO_DIR}/lefthook/base.yml")"
-if [ -n "$APM_VERSION" ] && [ "$PARTS_VERSION" = "v${APM_VERSION}" ]; then
-  printf '  [pass] lefthook/base.yml declares v%s, the apm.yml version\n' "$APM_VERSION"
+PREFLIGHT_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "${REPO_DIR}/release-preflight/pyproject.toml")"
+if [ -n "$APM_VERSION" ] && [ "$PARTS_VERSION" = "v${APM_VERSION}" ] && [ "$PREFLIGHT_VERSION" = "$APM_VERSION" ]; then
+  printf '  [pass] lefthook/base.yml and release-preflight declare the apm.yml version %s\n' "$APM_VERSION"
   PASSED=$((PASSED + 1))
 else
-  printf '  [FAIL] lefthook/base.yml declares %s, apm.yml has %s\n' "$PARTS_VERSION" "$APM_VERSION" >&2
+  printf '  [FAIL] apm.yml %s, lefthook/base.yml %s, release-preflight %s\n' \
+    "$APM_VERSION" "$PARTS_VERSION" "$PREFLIGHT_VERSION" >&2
   FAILED=$((FAILED + 1))
 fi
 
@@ -408,7 +410,7 @@ mv "$SHARED" "${SHARED}.offline"
 consumer_config "$SHARED_URL" "$NEXT_TAG" > "${STALE}/lefthook.yml"
 stage_change_on_branch "$STALE" task-stale
 assert_fail_contains "pre-commit fails when lefthook falls back to an older tag" \
-  "pins agent-workflow ${NEXT_TAG}, but lefthook loaded lefthook/base.yml from ${SHARED_TAG}" \
+  "pins agent-workflow ${NEXT_TAG}, but lefthook loaded the shared parts from ${SHARED_TAG}" \
   git -C "$STALE" commit -m "clean message"
 git -C "$STALE" commit -q --no-verify -m "clean message"
 assert_fail_contains "pre-push fails when lefthook falls back to an older tag" \
