@@ -24,6 +24,7 @@ from typing import Any
 
 from PIL import Image
 
+from store_listing import app_store_policy as asp
 from store_listing import compose_screenshots as cs
 from store_listing import sync_store_listing as ssl
 
@@ -193,7 +194,7 @@ Kokage - 测试标题
 **推广文本** ({n}/170)
 
 ```
-在设备上离线免费，或使用 Kokage Cloud 即刻开聊。
+在设备上本地离线运行，或使用 Kokage Cloud 即刻开聊。
 ```
 
 **描述** ({n}/4000)
@@ -232,7 +233,7 @@ Kokage - 測試標題
 **宣傳文字** ({n}/170)
 
 ```
-在裝置上離線免費，或使用 Kokage Cloud 即刻開聊。
+在裝置上本機離線執行，或使用 Kokage Cloud 即刻開聊。
 ```
 
 **描述** ({n}/4000)
@@ -2640,6 +2641,692 @@ class StoreListingUnitTests(unittest.TestCase):
                 os.environ["CAPTION_FONT_INDEX"] = "0"
                 os.environ["CAPTION_FONT_INDEX_EN"] = "999"
                 self.assertEqual(cs.resolve_caption_font("en", root, style), (real_font, 0))
+
+    def test_app_store_guideline_237_price_and_free_reference_checks(self) -> None:
+        # Must flag price, free, and discount terms across JA, EN, ZH-Hans, ZH-Hant,
+        # fullwidth variants, and currencies, returning the full matched token.
+        for bad, expected in (
+            ("無料の過去問演習・解説とAI記述採点", "無料"),
+            ("すべて無料・ログイン不要", "無料"),
+            ("無償で利用できます", "無償"),
+            ("タダで使える学習アプリ", "タダ"),
+            ("ゼロ円ではじめる", "ゼロ円"),
+            ("期間限定割引", "割引"),
+            ("大幅値下げ実施中", "値下げ"),
+            ("特別価格でご提供", "特別価格"),
+            ("特価セール", "特価"),
+            ("半額キャンペーン", "半額"),
+            ("サマーセール", "セール"),
+            ("500円から", "500円"),
+            ("1,500円", "1,500円"),
+            ("０円スタート", "0円"),
+            ("30%オフ", "30%オフ"),
+            ("Free offline AI on your device", "Free"),
+            ("Ｆｒｅｅ offline AI", "Free"),
+            ("Chat free offline", "free"),
+            ("Start your free-trial today", "free"),
+            ("Free up to 100 scans", "Free"),
+            ("Local AI—free on your device", "free"),
+            ("Try it free—form your habits", "free"),
+            ("-Free offline AI", "Free"),
+            ("Cost-free local AI", "Cost-free"),
+            ("Fee-free study", "Fee-free"),
+            ("Freemium study plan", "Freemium"),
+            ("Freeware utility", "Freeware"),
+            ("Discounted study packs", "Discounted"),
+            ("Now on sale", "sale"),
+            ("Summer sale event", "sale"),
+            ("study,sale,notes", "sale"),
+            ("50% off this week", "50% off"),
+            ("12.5% off launch week", "12.5% off"),
+            ("50%-off launch offer", "50%-off"),
+            ("５０％ＯＦＦ", "50%OFF"),
+            ("Included at no cost", "no cost"),
+            ("Zero-cost local mode", "Zero-cost"),
+            ("No-cost flashcards", "No-cost"),
+            ("Available at no charge", "no charge"),
+            ("No fees, no account needed", "No fees"),
+            ("Zero fees forever", "Zero fees"),
+            ("No charges or hidden costs", "No charges"),
+            ("No costs to start", "No costs"),
+            ("Only $4.99", "$4.99"),
+            ("Only ＄4.99", "$4.99"),
+            ("Just $.99 today", "$.99"),
+            ("Pack 4.99€", "4.99€"),
+            ("Pack 500¥", "500¥"),
+            ("Pack 5$", "5$"),
+            ("￥1,500", "¥1,500"),
+            ("USD 49.99 pack", "USD 49.99"),
+            ("５００ ＪＰＹ", "500 JPY"),
+            ("本地 AI 免费离线运行", "免费"),
+            ("本機 AI 免費離線執行", "免費"),
+            ("今日限免", "限免"),
+            ("限时折扣", "折扣"),
+            ("限时8折", "8折"),
+            ("全场7.5折", "7.5折"),
+            ("限时0.5折", "0.5折"),
+            ("85折入手", "85折"),
+            ("限时优惠开启", "限时优惠"),
+            ("限時優惠進行中", "限時優惠"),
+            ("特惠活动", "特惠"),
+            ("优惠价体验", "优惠价"),
+            ("優惠價體驗", "優惠價"),
+            ("0元体验", "0元"),
+            ("零元開始", "零元"),
+            ("仅需6元", "6元"),
+            ("9.9元解锁", "9.9元"),
+            ("新台幣 199 元", "199 元"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(asp.find_app_store_price_reference(bad), expected)
+
+        # Must not false-positive on compound adjectives, dates, math terms, or unrelated substrings.
+        for ok in (
+            "過去問演習・AI解説と午後記述採点",
+            "データダウンロード対応",
+            "セールスエンジニア試験対策",
+            "100%オフライン動作",
+            "100% offline on your device",
+            "Ad-free and hands-free voice chat",
+            "Ad–free and Hands−free voice chat",
+            "Distraction-free reading mode",
+            "Free-form AI chat",
+            "Free-text meal logging",
+            "Free-response exam grading",
+            "Free up storage space",
+            "Freedom to choose local or cloud",
+            "Sales report and wholesale tracker",
+            "Point of sale terminal guide",
+            "Point-of-sale terminal guide",
+            "Point–of–sale terminal guide",
+            "Point‐of‐sale terminal guide",
+            "Point of\nsale terminal guide",
+            "①円グラフで栄養を確認",
+            "②元のページをすぐ開ける",
+            "①元気な毎日を記録",
+            "③折線圖追蹤趨勢",
+            "2020元旦アップデート",
+            "2020元年記念",
+            "10元素一覧",
+            "3次元グラフィックと1元配置・10元配置",
+            "3折りパンフレット読み取り",
+        ):
+            with self.subTest(ok=ok):
+                self.assertIsNone(asp.find_app_store_price_reference(ok))
+
+        # Line-wrapped hyphenated -free compounds stay intact when joined,
+        # while spaced dashes and em-dashes before "free" are never collapsed into an exemption.
+        self.assertIsNone(
+            asp.find_app_store_price_reference(asp.join_caption_lines(["Ad-", "free reading"]))
+        )
+        self.assertIsNone(
+            asp.find_app_store_price_reference(asp.join_caption_lines(["Hands-", "free voice chat"]))
+        )
+        for bad_lines in (
+            ["Kokage - Free AI chat"],
+            ["Offline AI — free to use"],
+            ["Offline AI -", "free to use"],
+            ["Offline AI —", "free forever"],
+            ["Local AI –", "free on your device"],
+            ["- Free offline AI"],
+        ):
+            with self.subTest(bad_lines=bad_lines):
+                self.assertEqual(
+                    asp.find_app_store_price_reference(asp.join_caption_lines(bad_lines)).lower(),  # type: ignore[union-attr]
+                    "free",
+                )
+
+        cfg = make_test_config()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = populate_synthetic_bundle(root, version="2.0.0")
+            listing = bundle_dir / "listing_copy.md"
+            base_text = listing.read_text(encoding="utf-8")
+
+            # Free/price wording is allowed in App Store Description, What's New, and Google Play fields.
+            allowed_text = (
+                base_text
+                .replace(
+                    "こかげは3DのAIキャラクターと会話できるアプリです。",
+                    "問題演習とAI解説はすべて無料。アプリ内課金は500円からです。",
+                )
+                .replace(
+                    "Fresh update for 2.0.0.",
+                    "Free offline study mode and $0 starter notes.",
+                )
+                .replace(
+                    "端末内でもクラウドでも声で話せる3DのAIキャラクター。",
+                    "無料解説つき。端末内でもクラウドでも声で話せる。",
+                )
+            )
+            listing.write_text(allowed_text, encoding="utf-8")
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0"
+            )
+
+            # Rejects price/free wording in App Store name, subtitle, keywords, and promotional text.
+            for old, new, field_label in (
+                ("こかげ - テスト", "無料のテストアプリ", "名前"),
+                ("端末内でもクラウドでも", "無料の過去問演習・解説とAI記述採点", "サブタイトル"),
+                ("avatar,VRM,anime,offline", "avatar,free,anime,offline", "Keywords"),
+                (
+                    "Talk with a 3D AI character offline or on Kokage Cloud.",
+                    "Chat free offline or on Kokage Cloud.",
+                    "Promotional text",
+                ),
+            ):
+                listing.write_text(base_text.replace(old, new, 1), encoding="utf-8")
+                with self.subTest(field=field_label), self.assertRaises(ssl.StoreSyncError) as ctx:
+                    ssl.load_and_validate_bundle(
+                        bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0"
+                    )
+                self.assertIn("APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE", str(ctx.exception))
+                self.assertIn(field_label, str(ctx.exception))
+
+            # Restore clean listing_copy.md and test bundle captions.json enforcement in sync & compose.
+            listing.write_text(base_text, encoding="utf-8")
+            captions_path = bundle_dir / "captions.json"
+            clean_captions = {
+                "slots": ["01_home"],
+                "wordmarks": {"ja": "テスト", "en": "Test"},
+                "feature_captions": {"ja": ["無料解説つき機能カード"], "en": ["Free Play feature graphic"]},
+                "captions": {
+                    "ja": {"01_home": ["データダウンロード対応", "100%オフライン演習"]},
+                    "en": {"01_home": ["Hands-", "free and ad-free study"]},
+                },
+            }
+            captions_path.write_text(json.dumps(clean_captions, ensure_ascii=False), encoding="utf-8")
+            # Play-only feature_captions may mention 無料/Free; clean screenshot captions pass both tools.
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0"
+            )
+            cs.load_captions(captions_path)
+
+            # Violating screenshot captions fail both store-listing-sync (app-store/all) and compose.
+            bad_captions = {
+                **clean_captions,
+                "captions": {
+                    "ja": {"01_home": ["選択肢ごとの詳しいAI解説が", "すべて無料・ログイン不要"]},
+                    "en": {"01_home": ["Study pack now on", "sale today"]},
+                },
+            }
+            captions_path.write_text(json.dumps(bad_captions, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(ssl.StoreSyncError) as sync_ctx:
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
+            self.assertIn("captions[ja][01_home]", str(sync_ctx.exception))
+            self.assertIn("captions[en][01_home]", str(sync_ctx.exception))
+
+            # Google Play-only sync does not enforce App Store Guideline 2.3.7 on captions.json.
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="google-play"
+            )
+
+            with self.assertRaises(ValueError) as comp_ctx:
+                cs.load_captions(captions_path)
+            self.assertIn("Guideline 2.3.7", str(comp_ctx.exception))
+            self.assertIn("captions[ja][01_home]", str(comp_ctx.exception))
+            self.assertIn("captions[en][01_home]", str(comp_ctx.exception))
+
+            # Fail-closed captions.json structure, unknown locales, locale mismatch, and symlink/dir checks.
+            for bad_doc, expected_err in (
+                ({"captions": "not-a-dict"}, "expected 'captions' object"),
+                ({"captions": {}}, "no captions found for configured locales"),
+                ({"captions": {"ja-JP": {"01_home": ["すべて無料"]}}}, "unknown locale key"),
+                ({"captions": {"ja": {}}}, "must be a non-empty object"),
+                ({"captions": {"ja": {"01_home": []}}}, "must be a non-empty list"),
+                ({"captions": {"ja": {"01_home": ["   "]}}}, "must be a non-empty list"),
+                ({"captions": {"ja": {"01_home": [123]}}}, "must be a non-empty list"),
+            ):
+                captions_path.write_text(json.dumps(bad_doc, ensure_ascii=False), encoding="utf-8")
+                with self.subTest(bad_doc=bad_doc), self.assertRaisesRegex(ssl.StoreSyncError, expected_err):
+                    ssl.load_and_validate_bundle(
+                        bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                    )
+
+            # Complete locale mismatch against rules.locales fails closed.
+            captions_path.write_text(
+                json.dumps({"captions": {"en": {"01_home": ["Clean caption"]}}}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ssl.StoreSyncError, "no captions found for configured locales"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir,
+                    config=cfg,
+                    expected_version="2.0.0",
+                    store="app-store",
+                    rules=ssl.ListingRules(locales=("ja",)),
+                )
+
+            # Malformed JSON, dangling symlink, and directory at captions.json all fail closed.
+            captions_path.write_text("{broken json", encoding="utf-8")
+            with self.assertRaisesRegex(ssl.StoreSyncError, "Malformed JSON"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
+            captions_path.unlink()
+            captions_path.symlink_to(root / "does-not-exist.json")
+            with self.assertRaisesRegex(ssl.StoreSyncError, "Failed to read"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
+            captions_path.unlink()
+            captions_path.mkdir()
+            with self.assertRaisesRegex(ssl.StoreSyncError, "Failed to read"):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir, config=cfg, expected_version="2.0.0", store="app-store"
+                )
+
+            # build_bundle rejects violating captions atomically without overwriting existing outputs.
+            comp_bundle = root / "compose_atomic"
+            write_compose_raws(comp_bundle, "iphone", ("ja",), ("01_home",))
+            icon = comp_bundle / "icon.png"
+            Image.new("RGB", (128, 128)).save(icon)
+            comp_caps = comp_bundle / "captions.json"
+            style = cs.ComposeStyle(archive_prefix="example", default_wordmark="Example",
+                                    fonts={"fallback": find_test_font()})
+            comp_caps.write_text(json.dumps({
+                "slots": ["01_home"],
+                "wordmarks": {"ja": "テスト"},
+                "captions": {"ja": {"01_home": ["過去問を", "毎日演習"]}},
+            }, ensure_ascii=False), encoding="utf-8")
+            cs.build_bundle(
+                bundle_dir=comp_bundle, captions_path=comp_caps, icon_path=icon,
+                repo_root=comp_bundle, style=style,
+            )
+            sentinel = comp_bundle / "upload/App Store/iPhone 6.3 inch - Japanese/1.png"
+            before = sentinel.read_bytes()
+            comp_caps.write_text(json.dumps({
+                "slots": ["01_home"],
+                "wordmarks": {"ja": "テスト"},
+                "captions": {"ja": {"01_home": ["すべて無料"]}},
+            }, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Guideline 2.3.7"):
+                cs.build_bundle(
+                    bundle_dir=comp_bundle, captions_path=comp_caps, icon_path=icon,
+                    repo_root=comp_bundle, style=style,
+                )
+            self.assertEqual(sentinel.read_bytes(), before)
+
+    def test_app_store_guideline_237_screenshot_ocr_checks(self) -> None:
+        # Line-level and line-pair OCR scanning (including hyphen-wrap and Point-of-sale guards).
+        for lines, expected_match in (
+            (["PP-OCRv6", "Free, works offline"], "Free"),
+            (["PP-OCRv6", "無料、オフライン対応"], "無料"),
+            (["PP-OCRv6", "免费，可离线运行"], "免费"),
+            (["PP-OCRv6", "免費，可離線執行"], "免費"),
+            (["Upgrade", "Only $4.99 / mo"], "$4.99"),
+            (["Special offer", "50%", "off this week"], "50% off"),
+            (["Available at", "no", "cost today"], "no cost"),
+            (["Cost-", "free local AI"], "Cost-free"),
+            (["Offline AI —", "free forever"], "free"),
+            # Next line starting with "Text" must NOT cancel a real "Free" on the prior line.
+            (["Try for Free", "Text recognition"], "Free"),
+            # "Point of" + "sale, Free today" skips exempt "sale" but still catches "Free".
+            (["Point of", "sale, Free today"], "Free"),
+            # "Point of" + "sale ..." must still scan the adjacent wrapped line pair.
+            (["Point of", "sale 50%", "off today"], "50% off"),
+            (["Point of", "sale — no", "cost"], "no cost"),
+            (["Point of", "sale $", "4.99"], "$ 4.99"),
+            (["Point of", "sale 500", "円"], "500 円"),
+        ):
+            with self.subTest(lines=lines):
+                hit = asp.scan_ocr_lines_for_price_reference(lines)
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit[0].lower(), expected_match.lower())
+
+        for ok_lines in (
+            ["Now", "Salmon fillets", "Use one"],
+            ["Ad-", "free reading"],
+            ["Hands-", "free voice chat"],
+            ["Point of", "sale terminal"],
+            ["Point of", "sale and Point of", "sale"],
+            ["100%", "offline on your device"],
+            [],
+        ):
+            with self.subTest(ok_lines=ok_lines):
+                self.assertIsNone(asp.scan_ocr_lines_for_price_reference(ok_lines))
+
+        # Long OCR snippets are normalized and truncated cleanly.
+        long_hit = asp.scan_ocr_lines_for_price_reference(["Free " + ("word " * 40)])
+        self.assertIsNotNone(long_hit)
+        assert long_hit is not None
+        self.assertLessEqual(len(long_hit[1]), 120)
+        self.assertTrue(long_hit[1].endswith("..."))
+
+        # Invalid mode is rejected.
+        with self.assertRaises(ValueError):
+            asp.scan_app_store_screenshots([], mode="bogus")
+
+        # Fallback and require-mode behavior when backends are unavailable or partial.
+        p_en = Path("/tmp/en_shot.png")
+        p_ja = Path("/tmp/ja_shot.png")
+        targets = [("en", "en_1.png", p_en), ("ja", "ja_1.png", p_ja)]
+        with (
+            mock.patch.object(asp.sys, "platform", "darwin"),
+            mock.patch.object(
+                asp,
+                "_run_apple_vision_ocr",
+                side_effect=asp.ScreenshotOcrUnavailableError("vision blocked"),
+            ),
+            mock.patch.object(
+                asp,
+                "_run_tesseract_ocr",
+                return_value=(
+                    {("en", p_en): ["PP-OCRv6", "Free, works offline"]},
+                    ["WARNING: skipped ja (jpn)"],
+                ),
+            ),
+        ):
+            res_auto = asp.scan_app_store_screenshots(targets, mode="auto")
+            self.assertEqual(res_auto.backend, "tesseract")
+            self.assertEqual(res_auto.scanned_count, 1)
+            self.assertEqual(len(res_auto.violations), 1)
+            self.assertEqual(res_auto.violations[0].match, "Free")
+            self.assertEqual(len(res_auto.warnings), 1)
+
+            with self.assertRaises(asp.ScreenshotOcrUnavailableError):
+                asp.scan_app_store_screenshots(targets, mode="require")
+
+        with (
+            mock.patch.object(asp.sys, "platform", "linux"),
+            mock.patch.object(
+                asp,
+                "_run_tesseract_ocr",
+                side_effect=asp.ScreenshotOcrUnavailableError("tesseract not found"),
+            ),
+        ):
+            res_missing = asp.scan_app_store_screenshots(targets, mode="auto")
+            self.assertIsNone(res_missing.backend)
+            self.assertEqual(res_missing.scanned_count, 0)
+            self.assertEqual(len(res_missing.warnings), 1)
+            self.assertIn("Guideline 2.3.7", res_missing.warnings[0])
+
+            with self.assertRaises(asp.ScreenshotOcrUnavailableError):
+                asp.scan_app_store_screenshots(targets, mode="require")
+
+        # Custom extractor missing a path fails closed.
+        with self.assertRaises(asp.ScreenshotOcrError):
+            asp.scan_app_store_screenshots(
+                targets,
+                mode="auto",
+                extractor=lambda _pairs: {p_en: ["clean"]},
+            )
+
+        # Cached swiftc compile failure must NOT repeatedly invoke swift on PATH,
+        # and partial Vision failures must report the caller's full screenshot label.
+        with (
+            mock.patch.object(asp.sys, "platform", "darwin"),
+            mock.patch.object(asp, "_ensure_vision_helper_binary", return_value=None),
+            mock.patch.object(asp, "_VISION_COMPILE_ERROR", "xcode license required"),
+            mock.patch.object(asp.shutil, "which", return_value="/usr/bin/swift") as which_mock,
+            mock.patch.object(
+                asp,
+                "_run_tesseract_ocr",
+                return_value=({("en", p_en): ["Clean"], ("ja", p_ja): ["Clean"]}, []),
+            ),
+        ):
+            fallback_res = asp.scan_app_store_screenshots(targets, mode="auto")
+            self.assertEqual(fallback_res.backend, "tesseract")
+            which_mock.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as td_vision:
+            r_vis = Path(td_vision)
+            shot_a = r_vis / "a.png"
+            shot_b = r_vis / "b.png"
+            shot_a.write_bytes(b"a")
+            shot_b.write_bytes(b"b")
+            partial_json = json.dumps(
+                [
+                    {"index": 0, "path": str(shot_a.resolve()), "lines": ["無料、オフライン対応"]},
+                    {"index": 1, "path": str(shot_b.resolve()), "lines": [], "ocrError": "vision err"},
+                ],
+                ensure_ascii=False,
+            )
+            fake_bin = r_vis / "fake_vision"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            with (
+                mock.patch.object(asp.sys, "platform", "darwin"),
+                mock.patch.object(asp, "_ensure_vision_helper_binary", return_value=fake_bin),
+                mock.patch.object(
+                    asp.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        args=[str(fake_bin)], returncode=0, stdout=partial_json, stderr=""
+                    ),
+                ) as run_mock,
+            ):
+                partial_res = asp.scan_app_store_screenshots(
+                    [
+                        ("ja", "App Store/iPhone 6.3 inch - Japanese/1.png", shot_a),
+                        ("en", "App Store/iPad 13 inch - English/1.png", shot_b),
+                    ],
+                    mode="auto",
+                )
+                self.assertEqual(partial_res.backend, "apple-vision")
+                self.assertEqual(len(partial_res.violations), 1)
+                self.assertEqual(partial_res.violations[0].match, "無料")
+                self.assertEqual(len(partial_res.warnings), 1)
+                self.assertIn("App Store/iPad 13 inch - English/1.png", partial_res.warnings[0])
+                # Verify UTF-8 decoding is explicitly requested (safe under LC_ALL=C).
+                self.assertEqual(run_mock.call_args.kwargs.get("encoding"), "utf-8")
+                self.assertEqual(run_mock.call_args.kwargs.get("errors"), "replace")
+
+        # Sync and compose integration with injected deterministic OCR extractor.
+        cfg = make_test_config()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = populate_synthetic_bundle(root, version="2.0.0")
+            ja_shot = bundle_dir / "upload/App Store/iPad 13 inch - Japanese/1.png"
+            en_shot = bundle_dir / "upload/App Store/iPhone 6.3 inch - English/1.png"
+
+            def fake_sync_ocr(pairs: Any) -> dict[Path, list[str]]:
+                out: dict[Path, list[str]] = {}
+                for _loc, path in pairs:
+                    if path == ja_shot:
+                        out[path] = ["PP-OCRv6", "無料、オフライン対応"]
+                    elif path == en_shot:
+                        out[path] = ["Qwen3.5 2B", "Free, works offline"]
+                    else:
+                        out[path] = ["Now", "Salmon fillets"]
+                return out
+
+            # auto & require fail closed on in-app UI price/free matches.
+            for mode in ("auto", "require"):
+                with self.subTest(sync_mode=mode), self.assertRaises(ssl.StoreSyncError) as ctx:
+                    ssl.load_and_validate_bundle(
+                        bundle_dir=bundle_dir,
+                        config=cfg,
+                        expected_version="2.0.0",
+                        store="app-store",
+                        screenshot_ocr=mode,
+                        screenshot_ocr_extractor=fake_sync_ocr,
+                    )
+                msg = str(ctx.exception)
+                self.assertIn("APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE", msg)
+                self.assertIn("無料、オフライン対応", msg)
+                self.assertIn("Free, works offline", msg)
+
+            # warn emits warnings via callback and bundle.warnings without failing.
+            seen_warnings: list[str] = []
+            warn_bundle = ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=cfg,
+                expected_version="2.0.0",
+                store="app-store",
+                screenshot_ocr="warn",
+                screenshot_ocr_extractor=fake_sync_ocr,
+                warn=seen_warnings.append,
+            )
+            self.assertEqual(len(warn_bundle.warnings), 2)
+            self.assertEqual(seen_warnings, list(warn_bundle.warnings))
+
+            # off skips OCR completely.
+            called = False
+
+            def should_not_run(pairs: Any) -> dict[Path, list[str]]:
+                nonlocal called
+                called = True
+                return {path: ["Free"] for _loc, path in pairs}
+
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=cfg,
+                expected_version="2.0.0",
+                store="app-store",
+                screenshot_ocr="off",
+                screenshot_ocr_extractor=should_not_run,
+            )
+            self.assertFalse(called)
+
+            # Google Play-only sync skips App Store screenshot OCR.
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=cfg,
+                expected_version="2.0.0",
+                store="google-play",
+                screenshot_ocr="require",
+                screenshot_ocr_extractor=should_not_run,
+            )
+            self.assertFalse(called)
+
+            # Invalid mode in load_and_validate_bundle fails closed.
+            with self.assertRaises(ssl.StoreSyncError):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir,
+                    config=cfg,
+                    expected_version="2.0.0",
+                    screenshot_ocr="invalid",
+                )
+
+            # Compose scans iphone/ipad raw captures atomically before touching outputs,
+            # and leaves android raw captures exempt.
+            comp_bundle = root / "compose_ocr"
+            write_compose_raws(comp_bundle, "iphone", ("en",), ("01_home",))
+            write_compose_raws(comp_bundle, "ipad", ("en",), ("01_home",))
+            write_compose_raws(comp_bundle, "android", ("en",), ("01_home",))
+            icon = comp_bundle / "icon.png"
+            Image.new("RGB", (128, 128)).save(icon)
+            comp_caps = comp_bundle / "captions.json"
+            comp_caps.write_text(
+                json.dumps(
+                    {
+                        "slots": ["01_home"],
+                        "wordmarks": {"en": "Example"},
+                        "captions": {"en": {"01_home": ["Organize your", "everyday items"]}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            style = cs.ComposeStyle(
+                archive_prefix="example",
+                default_wordmark="Example",
+                fonts={"fallback": find_test_font()},
+            )
+
+            seen_compose_paths: list[Path] = []
+
+            def clean_compose_ocr(pairs: Any) -> dict[Path, list[str]]:
+                seen_compose_paths.extend(p for _loc, p in pairs)
+                # Android should never be passed to App Store OCR.
+                return {p: ["Now", "Ready"] for _loc, p in pairs}
+
+            cs.build_bundle(
+                bundle_dir=comp_bundle,
+                captions_path=comp_caps,
+                icon_path=icon,
+                repo_root=comp_bundle,
+                style=style,
+                screenshot_ocr="require",
+                screenshot_ocr_extractor=clean_compose_ocr,
+            )
+            self.assertEqual(len(seen_compose_paths), 2)
+            self.assertTrue(all("android" not in str(p) for p in seen_compose_paths))
+
+            sentinel = comp_bundle / "upload/App Store/iPhone 6.3 inch - English/1.png"
+            before = sentinel.read_bytes()
+
+            def dirty_compose_ocr(pairs: Any) -> dict[Path, list[str]]:
+                return {
+                    p: (["Free, works offline"] if "ipad" in str(p) else ["Clean"])
+                    for _loc, p in pairs
+                }
+
+            with self.assertRaisesRegex(ValueError, "Guideline 2.3.7"):
+                cs.build_bundle(
+                    bundle_dir=comp_bundle,
+                    captions_path=comp_caps,
+                    icon_path=icon,
+                    repo_root=comp_bundle,
+                    style=style,
+                    screenshot_ocr="auto",
+                    screenshot_ocr_extractor=dirty_compose_ocr,
+                )
+            self.assertEqual(sentinel.read_bytes(), before)
+
+            comp_warnings: list[str] = []
+            comp_res = cs.build_bundle(
+                bundle_dir=comp_bundle,
+                captions_path=comp_caps,
+                icon_path=icon,
+                repo_root=comp_bundle,
+                style=style,
+                screenshot_ocr="warn",
+                screenshot_ocr_extractor=dirty_compose_ocr,
+                warn=comp_warnings.append,
+            )
+            self.assertEqual(len(comp_res["warnings"]), 1)
+            self.assertEqual(comp_warnings, comp_res["warnings"])
+
+            # Real end-to-end OCR smoke test on a rendered PNG with no mocked extractor:
+            # if macOS Vision or tesseract is active, it must catch "Free, works offline";
+            # otherwise it must emit a non-empty skip warning (never silent pass).
+            from PIL import ImageDraw, ImageFont
+
+            real_png = root / "real_ocr_shot.png"
+            img = Image.new("RGB", (800, 260), (248, 246, 240))
+            draw = ImageDraw.Draw(img)
+            font = ImageFont.truetype(find_test_font(), 48)
+            draw.text((40, 40), "PP-OCRv6", fill=(20, 20, 20), font=font)
+            draw.text((40, 130), "Free, works offline", fill=(20, 20, 20), font=font)
+            img.save(real_png)
+            real_res = asp.scan_app_store_screenshots(
+                [("en", "real_ocr_shot.png", real_png)], mode="auto"
+            )
+            if real_res.backend is not None:
+                self.assertEqual(len(real_res.violations), 1)
+                self.assertEqual(real_res.violations[0].match.lower(), "free")
+            else:
+                self.assertTrue(real_res.warnings)
+
+        # Direct script invocation works even when the store_listing package is absent from sys.path
+        # (exercises the non-package sibling import branch under uv run).
+        src_dir = Path(ssl.__file__).resolve().parent
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        runner = (
+            "import runpy, sys\n"
+            "src_dir, script = sys.argv[1], sys.argv[2]\n"
+            "class BlockPkg:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'store_listing' or name.startswith('store_listing.'):\n"
+            "            raise ModuleNotFoundError(name, name=name)\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, BlockPkg())\n"
+            "sys.path = [src_dir] + [p for p in sys.path if p != src_dir and not p.endswith('/src')]\n"
+            "sys.argv = [script, '--help']\n"
+            "runpy.run_path(script, run_name='__main__')\n"
+        )
+        for script_name in ("sync_store_listing.py", "compose_screenshots.py"):
+            res = subprocess.run(
+                [sys.executable, "-c", runner, str(src_dir), str(src_dir / script_name)],
+                cwd=str(src_dir.parent.parent),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":

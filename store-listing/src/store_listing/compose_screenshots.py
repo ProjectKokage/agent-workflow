@@ -36,9 +36,30 @@ import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+if __package__:
+    from .app_store_policy import (
+        SCREENSHOT_OCR_MODES,
+        ScreenshotOcrError,
+        ScreenshotOcrExtractor,
+        ScreenshotOcrUnavailableError,
+        find_app_store_price_reference,
+        join_caption_lines,
+        scan_app_store_screenshots,
+    )
+else:
+    from app_store_policy import (  # type: ignore[import-not-found,no-redef]
+        SCREENSHOT_OCR_MODES,
+        ScreenshotOcrError,
+        ScreenshotOcrExtractor,
+        ScreenshotOcrUnavailableError,
+        find_app_store_price_reference,
+        join_caption_lines,
+        scan_app_store_screenshots,
+    )
 
 Color = tuple[int, int, int]
 # A font file, or a font file and its face index inside a collection (.ttc).
@@ -921,6 +942,7 @@ def load_captions(captions_path: Path, style: ComposeStyle = ComposeStyle()) -> 
     if not locales:
         raise ValueError(f"captions.json has no supported locales: {captions_path}")
     captions: dict[str, dict[str, list[str]]] = {}
+    price_violations: list[str] = []
     for loc in locales:
         loc_map = raw_captions[loc]
         if not isinstance(loc_map, dict):
@@ -929,7 +951,17 @@ def load_captions(captions_path: Path, style: ComposeStyle = ComposeStyle()) -> 
         for slot in slots:
             if slot not in loc_map:
                 raise ValueError(f"Missing caption lines for locale={loc}, slot={slot}")
-            captions[loc][slot] = _caption_lines(loc_map[slot], context=f"captions[{loc}][{slot}]")
+            lines = _caption_lines(loc_map[slot], context=f"captions[{loc}][{slot}]")
+            captions[loc][slot] = lines
+            price_ref = find_app_store_price_reference(join_caption_lines(lines))
+            if price_ref:
+                price_violations.append(f"captions[{loc}][{slot}] ({price_ref!r})")
+    if price_violations:
+        joined = ", ".join(price_violations)
+        raise ValueError(
+            "App Store Guideline 2.3.7 forbids price/free references in screenshot captions "
+            f"in {captions_path}: {joined}; describe pricing or free features in the app description instead"
+        )
 
     def locale_map(key: str) -> dict[str, Any]:
         value = spec.get(key, {})
@@ -975,7 +1007,14 @@ def build_bundle(
     allow_partial: bool = False,
     style: ComposeStyle = ComposeStyle(),
     allow_fallback_font: bool = False,
+    screenshot_ocr: str = "auto",
+    screenshot_ocr_extractor: ScreenshotOcrExtractor | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
+    if screenshot_ocr not in SCREENSHOT_OCR_MODES:
+        raise ValueError(
+            f"Invalid screenshot OCR mode {screenshot_ocr!r}; expected one of {SCREENSHOT_OCR_MODES}"
+        )
     spec = load_captions(captions_path, style)
     slots, locales, captions, wordmarks = spec.slots, spec.locales, spec.captions, spec.wordmarks
 
@@ -1033,6 +1072,52 @@ def build_bundle(
             f"No wordmark for {missing_wordmarks}: add them to captions.json wordmarks "
             "or set compose.defaultWordmark"
         )
+
+    warnings: list[str] = []
+    if screenshot_ocr != "off":
+        app_store_ocr_targets: list[tuple[str, str, Path]] = []
+        for dev in ("iphone", "ipad"):
+            for loc in locales:
+                for slot in slots:
+                    raw_path = raw_dirs[dev] / f"{loc}_{slot}.png"
+                    if raw_path.is_file():
+                        app_store_ocr_targets.append(
+                            (loc, str(raw_path.relative_to(bundle_dir)), raw_path)
+                        )
+        if app_store_ocr_targets:
+            try:
+                ocr_result = scan_app_store_screenshots(
+                    app_store_ocr_targets,
+                    mode=screenshot_ocr,
+                    extractor=screenshot_ocr_extractor,
+                )
+            except (ScreenshotOcrUnavailableError, ScreenshotOcrError) as exc:
+                raise ValueError(str(exc)) from None
+            warnings.extend(ocr_result.warnings)
+            if ocr_result.violations:
+                if screenshot_ocr == "warn":
+                    for v in ocr_result.violations:
+                        warnings.append(
+                            f"WARNING: APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE "
+                            f"'{v.match}' in screenshot [{v.label}] (OCR: {v.line!r})"
+                        )
+                else:
+                    if warn is not None:
+                        for warning in warnings:
+                            warn(warning)
+                    joined = ", ".join(
+                        f"{v.label} ({v.match!r}; OCR: {v.line!r})"
+                        for v in ocr_result.violations
+                    )
+                    raise ValueError(
+                        "App Store Guideline 2.3.7 forbids price/free references in App Store "
+                        f"screenshots: {joined}; remove or hide those UI strings in App Store "
+                        "captures, or pass --screenshot-ocr warn if they are intentional sample "
+                        "document content"
+                    )
+    if warn is not None:
+        for warning in warnings:
+            warn(warning)
 
     fonts = {
         loc: resolve_caption_font(loc, repo_root, style, allow_fallback_font=allow_fallback_font)
@@ -1159,6 +1244,7 @@ def build_bundle(
         "app_store_zip_entries": asc_zip_count,
         "google_play_zip_entries": play_zip_count,
         "missing": missing,
+        "warnings": warnings,
     }
 
 
@@ -1195,6 +1281,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Use DejaVu Sans or Pillow's built-in font when no caption font is found "
         "(for offline CI tests, not for store uploads)",
     )
+    parser.add_argument(
+        "--screenshot-ocr",
+        choices=SCREENSHOT_OCR_MODES,
+        default="auto",
+        help="Scan App Store raw captures (iphone/ipad) for Guideline 2.3.7 price/free text using "
+        "local OCR: auto (fail on matches, warn if OCR unavailable; default), require (fail if OCR "
+        "unavailable or partial), warn (warn on matches without failing), or off",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root) if args.repo_root else default_repo_root()
@@ -1217,6 +1311,8 @@ def main(argv: list[str] | None = None) -> int:
             allow_partial=args.allow_partial,
             style=style,
             allow_fallback_font=args.allow_fallback_font,
+            screenshot_ocr=args.screenshot_ocr,
+            warn=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
     except (FileNotFoundError, ValueError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
