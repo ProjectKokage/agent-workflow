@@ -2,12 +2,13 @@
 """Validate and stage store listings, changelogs, and screenshots to
 App Store Connect and Google Play Developer API.
 
-Uses the Python 3 standard library, Pillow, and the system `openssl` CLI (for
-ES256 and RS256 JWT signing). Store rules (field limits, App Store Guideline
-2.3.7 metadata and caption checks, image sizes, terms Google Play refuses) live
-here; each app's own rules (retired terms, phrases its privacy answers rule
-out, its locales, its copyright holder) live in the app's
-`store/listing_rules.json`.
+Uses the Python 3 standard library, Pillow, the system `openssl` CLI (for
+ES256 and RS256 JWT signing), and optional local OCR (macOS Vision or
+`tesseract`) for App Store screenshot text checks. Store rules (field limits,
+App Store Guideline 2.3.7 metadata, caption, and screenshot text checks, image
+sizes, terms Google Play refuses) live here; each app's own rules (retired
+terms, phrases its privacy answers rule out, its locales, its copyright holder)
+live in the app's `store/listing_rules.json`.
 """
 
 from __future__ import annotations
@@ -39,14 +40,24 @@ from PIL import Image
 if __package__:
     from .app_store_policy import (
         APP_STORE_PRICE_FORBIDDEN_FIELDS,
+        SCREENSHOT_OCR_MODES,
+        ScreenshotOcrError,
+        ScreenshotOcrExtractor,
+        ScreenshotOcrUnavailableError,
         find_app_store_price_reference,
         join_caption_lines,
+        scan_app_store_screenshots,
     )
 else:
     from app_store_policy import (  # type: ignore[import-not-found,no-redef]
         APP_STORE_PRICE_FORBIDDEN_FIELDS,
+        SCREENSHOT_OCR_MODES,
+        ScreenshotOcrError,
+        ScreenshotOcrExtractor,
+        ScreenshotOcrUnavailableError,
         find_app_store_price_reference,
         join_caption_lines,
+        scan_app_store_screenshots,
     )
 
 APP_STORE_MANAGED_DISPLAY_TYPES = ("APP_IPHONE_61", "APP_IPAD_PRO_3GEN_129")
@@ -670,6 +681,7 @@ class StoreListingBundle:
     app_store_locales: list[AppStoreLocaleBundle]
     google_play_locales: list[GooglePlayLocaleBundle]
     checked_field_count: int
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -856,7 +868,14 @@ def load_and_validate_bundle(
     store: str = "all",
     update_counts: bool = False,
     rules: ListingRules = ListingRules(),
+    screenshot_ocr: str = "auto",
+    screenshot_ocr_extractor: ScreenshotOcrExtractor | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> StoreListingBundle:
+    if screenshot_ocr not in SCREENSHOT_OCR_MODES:
+        raise StoreSyncError(
+            f"Invalid screenshot OCR mode {screenshot_ocr!r}; expected one of {SCREENSHOT_OCR_MODES}"
+        )
     listing_path = bundle_dir / "listing_copy.md"
     if not listing_path.is_file():
         raise StoreSyncError(f"Missing listing copy file: {listing_path}")
@@ -868,6 +887,7 @@ def load_and_validate_bundle(
 
     sections: dict[str, list[tuple[str, int, str]]] = {}
     errors: list[str] = []
+    warnings: list[str] = []
     current_section: str | None = None
     i = 0
     total_blocks = 0
@@ -1028,6 +1048,7 @@ def load_and_validate_bundle(
     upload_dir = bundle_dir / "upload"
     app_store_locales: list[AppStoreLocaleBundle] = []
     google_play_locales: list[GooglePlayLocaleBundle] = []
+    app_store_ocr_targets: list[tuple[str, str, Path]] = []
 
     if store in ("all", "app-store"):
         for spec in APP_STORE_LOCALE_SPECS:
@@ -1076,7 +1097,7 @@ def load_and_validate_bundle(
                 allowed = APP_STORE_ALLOWED_DIMENSIONS[dt_name]
                 desc = " or ".join(f"{w}x{h}" for w, h in allowed)
                 try:
-                    shots_by_type[dt_name] = load_numbered_images(
+                    loaded_shots = load_numbered_images(
                         folder,
                         min_count=1,
                         max_count=10,
@@ -1084,6 +1105,15 @@ def load_and_validate_bundle(
                         dimension_description=desc,
                         max_bytes=MAX_ASC_IMAGE_BYTES,
                     )
+                    shots_by_type[dt_name] = loaded_shots
+                    for asset in loaded_shots:
+                        app_store_ocr_targets.append(
+                            (
+                                spec["key"],
+                                f"App Store/{folder.name}/{asset.path.name}",
+                                asset.path,
+                            )
+                        )
                 except StoreSyncError as e:
                     errors.append(str(e))
 
@@ -1158,6 +1188,32 @@ def load_and_validate_bundle(
                                     f"APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE '{price_ref}' "
                                     f"in [{captions_path.name}] captions[{loc}][{slot}]"
                                 )
+
+        if app_store_ocr_targets and screenshot_ocr != "off":
+            try:
+                ocr_result = scan_app_store_screenshots(
+                    app_store_ocr_targets,
+                    mode=screenshot_ocr,
+                    extractor=screenshot_ocr_extractor,
+                )
+            except (ScreenshotOcrUnavailableError, ScreenshotOcrError) as e:
+                errors.append(str(e))
+            else:
+                warnings.extend(ocr_result.warnings)
+                for violation in ocr_result.violations:
+                    if screenshot_ocr == "warn":
+                        warnings.append(
+                            f"WARNING: APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE "
+                            f"'{violation.match}' in screenshot [{violation.label}] "
+                            f"(OCR: {violation.line!r})"
+                        )
+                    else:
+                        errors.append(
+                            f"APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE "
+                            f"'{violation.match}' in screenshot [{violation.label}] "
+                            f"(OCR: {violation.line!r}; pass --screenshot-ocr warn if this "
+                            "is intentional sample document content)"
+                        )
 
     if store in ("all", "google-play"):
         for spec in GOOGLE_PLAY_LOCALE_SPECS:
@@ -1243,6 +1299,10 @@ def load_and_validate_bundle(
     if update_counts:
         listing_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
+    if warn is not None:
+        for warning in warnings:
+            warn(warning)
+
     if errors:
         detail = "\n".join(f" - {e}" for e in errors)
         raise StoreSyncError(
@@ -1253,6 +1313,7 @@ def load_and_validate_bundle(
         app_store_locales=app_store_locales,
         google_play_locales=google_play_locales,
         checked_field_count=total_blocks,
+        warnings=tuple(warnings),
     )
 
 
@@ -3001,6 +3062,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Rewrite (N/LIMIT) character counts in listing_copy.md during check",
     )
+    parser.add_argument(
+        "--screenshot-ocr",
+        choices=SCREENSHOT_OCR_MODES,
+        default="auto",
+        help="Scan App Store screenshots for Guideline 2.3.7 price/free text using local OCR: "
+        "auto (fail on matches, warn if OCR unavailable; default), require (fail if OCR unavailable "
+        "or partial), warn (warn on matches without failing), or off",
+    )
     return parser
 
 
@@ -3038,6 +3107,8 @@ def main(argv: list[str] | None = None) -> int:
             store=args.store,
             update_counts=args.update_counts,
             rules=rules,
+            screenshot_ocr=args.screenshot_ocr,
+            warn=lambda msg: print(msg, file=sys.stderr, flush=True),
         )
         asc_imgs = sum(
             len(shots)

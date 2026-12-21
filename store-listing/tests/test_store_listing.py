@@ -2946,6 +2946,293 @@ class StoreListingUnitTests(unittest.TestCase):
                 )
             self.assertEqual(sentinel.read_bytes(), before)
 
+    def test_app_store_guideline_237_screenshot_ocr_checks(self) -> None:
+        # Line-level and line-pair OCR scanning (including hyphen-wrap and Point-of-sale guards).
+        for lines, expected_match in (
+            (["PP-OCRv6", "Free, works offline"], "Free"),
+            (["PP-OCRv6", "無料、オフライン対応"], "無料"),
+            (["PP-OCRv6", "免费，可离线运行"], "免费"),
+            (["PP-OCRv6", "免費，可離線執行"], "免費"),
+            (["Upgrade", "Only $4.99 / mo"], "$4.99"),
+            (["Special offer", "50%", "off this week"], "50% off"),
+            (["Available at", "no", "cost today"], "no cost"),
+            (["Cost-", "free local AI"], "Cost-free"),
+            (["Offline AI —", "free forever"], "free"),
+            # Next line starting with "Text" must NOT cancel a real "Free" on the prior line.
+            (["Try for Free", "Text recognition"], "Free"),
+            # "Point of" + "sale, Free today" skips exempt "sale" but still catches "Free".
+            (["Point of", "sale, Free today"], "Free"),
+        ):
+            with self.subTest(lines=lines):
+                hit = asp.scan_ocr_lines_for_price_reference(lines)
+                self.assertIsNotNone(hit)
+                assert hit is not None
+                self.assertEqual(hit[0].lower(), expected_match.lower())
+
+        for ok_lines in (
+            ["Now", "Salmon fillets", "Use one"],
+            ["Ad-", "free reading"],
+            ["Hands-", "free voice chat"],
+            ["Point of", "sale terminal"],
+            ["100%", "offline on your device"],
+            [],
+        ):
+            with self.subTest(ok_lines=ok_lines):
+                self.assertIsNone(asp.scan_ocr_lines_for_price_reference(ok_lines))
+
+        # Long OCR snippets are normalized and truncated cleanly.
+        long_hit = asp.scan_ocr_lines_for_price_reference(["Free " + ("word " * 40)])
+        self.assertIsNotNone(long_hit)
+        assert long_hit is not None
+        self.assertLessEqual(len(long_hit[1]), 120)
+        self.assertTrue(long_hit[1].endswith("..."))
+
+        # Invalid mode is rejected.
+        with self.assertRaises(ValueError):
+            asp.scan_app_store_screenshots([], mode="bogus")
+
+        # Fallback and require-mode behavior when backends are unavailable or partial.
+        p_en = Path("/tmp/en_shot.png")
+        p_ja = Path("/tmp/ja_shot.png")
+        targets = [("en", "en_1.png", p_en), ("ja", "ja_1.png", p_ja)]
+        with (
+            mock.patch.object(asp.sys, "platform", "darwin"),
+            mock.patch.object(
+                asp,
+                "_run_apple_vision_ocr",
+                side_effect=asp.ScreenshotOcrUnavailableError("vision blocked"),
+            ),
+            mock.patch.object(
+                asp,
+                "_run_tesseract_ocr",
+                return_value=(
+                    {("en", p_en): ["PP-OCRv6", "Free, works offline"]},
+                    ["WARNING: skipped ja (jpn)"],
+                ),
+            ),
+        ):
+            res_auto = asp.scan_app_store_screenshots(targets, mode="auto")
+            self.assertEqual(res_auto.backend, "tesseract")
+            self.assertEqual(res_auto.scanned_count, 1)
+            self.assertEqual(len(res_auto.violations), 1)
+            self.assertEqual(res_auto.violations[0].match, "Free")
+            self.assertEqual(len(res_auto.warnings), 1)
+
+            with self.assertRaises(asp.ScreenshotOcrUnavailableError):
+                asp.scan_app_store_screenshots(targets, mode="require")
+
+        with (
+            mock.patch.object(asp.sys, "platform", "linux"),
+            mock.patch.object(
+                asp,
+                "_run_tesseract_ocr",
+                side_effect=asp.ScreenshotOcrUnavailableError("tesseract not found"),
+            ),
+        ):
+            res_missing = asp.scan_app_store_screenshots(targets, mode="auto")
+            self.assertIsNone(res_missing.backend)
+            self.assertEqual(res_missing.scanned_count, 0)
+            self.assertEqual(len(res_missing.warnings), 1)
+            self.assertIn("Guideline 2.3.7", res_missing.warnings[0])
+
+            with self.assertRaises(asp.ScreenshotOcrUnavailableError):
+                asp.scan_app_store_screenshots(targets, mode="require")
+
+        # Custom extractor missing a path fails closed.
+        with self.assertRaises(asp.ScreenshotOcrError):
+            asp.scan_app_store_screenshots(
+                targets,
+                mode="auto",
+                extractor=lambda _pairs: {p_en: ["clean"]},
+            )
+
+        # Sync and compose integration with injected deterministic OCR extractor.
+        cfg = make_test_config()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle_dir = populate_synthetic_bundle(root, version="2.0.0")
+            ja_shot = bundle_dir / "upload/App Store/iPad 13 inch - Japanese/1.png"
+            en_shot = bundle_dir / "upload/App Store/iPhone 6.3 inch - English/1.png"
+
+            def fake_sync_ocr(pairs: Any) -> dict[Path, list[str]]:
+                out: dict[Path, list[str]] = {}
+                for _loc, path in pairs:
+                    if path == ja_shot:
+                        out[path] = ["PP-OCRv6", "無料、オフライン対応"]
+                    elif path == en_shot:
+                        out[path] = ["Qwen3.5 2B", "Free, works offline"]
+                    else:
+                        out[path] = ["Now", "Salmon fillets"]
+                return out
+
+            # auto & require fail closed on in-app UI price/free matches.
+            for mode in ("auto", "require"):
+                with self.subTest(sync_mode=mode), self.assertRaises(ssl.StoreSyncError) as ctx:
+                    ssl.load_and_validate_bundle(
+                        bundle_dir=bundle_dir,
+                        config=cfg,
+                        expected_version="2.0.0",
+                        store="app-store",
+                        screenshot_ocr=mode,
+                        screenshot_ocr_extractor=fake_sync_ocr,
+                    )
+                msg = str(ctx.exception)
+                self.assertIn("APP STORE GUIDELINE 2.3.7 PRICE/FREE REFERENCE", msg)
+                self.assertIn("無料、オフライン対応", msg)
+                self.assertIn("Free, works offline", msg)
+
+            # warn emits warnings via callback and bundle.warnings without failing.
+            seen_warnings: list[str] = []
+            warn_bundle = ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=cfg,
+                expected_version="2.0.0",
+                store="app-store",
+                screenshot_ocr="warn",
+                screenshot_ocr_extractor=fake_sync_ocr,
+                warn=seen_warnings.append,
+            )
+            self.assertEqual(len(warn_bundle.warnings), 2)
+            self.assertEqual(seen_warnings, list(warn_bundle.warnings))
+
+            # off skips OCR completely.
+            called = False
+
+            def should_not_run(pairs: Any) -> dict[Path, list[str]]:
+                nonlocal called
+                called = True
+                return {path: ["Free"] for _loc, path in pairs}
+
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=cfg,
+                expected_version="2.0.0",
+                store="app-store",
+                screenshot_ocr="off",
+                screenshot_ocr_extractor=should_not_run,
+            )
+            self.assertFalse(called)
+
+            # Google Play-only sync skips App Store screenshot OCR.
+            ssl.load_and_validate_bundle(
+                bundle_dir=bundle_dir,
+                config=cfg,
+                expected_version="2.0.0",
+                store="google-play",
+                screenshot_ocr="require",
+                screenshot_ocr_extractor=should_not_run,
+            )
+            self.assertFalse(called)
+
+            # Invalid mode in load_and_validate_bundle fails closed.
+            with self.assertRaises(ssl.StoreSyncError):
+                ssl.load_and_validate_bundle(
+                    bundle_dir=bundle_dir,
+                    config=cfg,
+                    expected_version="2.0.0",
+                    screenshot_ocr="invalid",
+                )
+
+            # Compose scans iphone/ipad raw captures atomically before touching outputs,
+            # and leaves android raw captures exempt.
+            comp_bundle = root / "compose_ocr"
+            write_compose_raws(comp_bundle, "iphone", ("en",), ("01_home",))
+            write_compose_raws(comp_bundle, "ipad", ("en",), ("01_home",))
+            write_compose_raws(comp_bundle, "android", ("en",), ("01_home",))
+            icon = comp_bundle / "icon.png"
+            Image.new("RGB", (128, 128)).save(icon)
+            comp_caps = comp_bundle / "captions.json"
+            comp_caps.write_text(
+                json.dumps(
+                    {
+                        "slots": ["01_home"],
+                        "wordmarks": {"en": "Example"},
+                        "captions": {"en": {"01_home": ["Organize your", "everyday items"]}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            style = cs.ComposeStyle(
+                archive_prefix="example",
+                default_wordmark="Example",
+                fonts={"fallback": find_test_font()},
+            )
+
+            seen_compose_paths: list[Path] = []
+
+            def clean_compose_ocr(pairs: Any) -> dict[Path, list[str]]:
+                seen_compose_paths.extend(p for _loc, p in pairs)
+                # Android should never be passed to App Store OCR.
+                return {p: ["Now", "Ready"] for _loc, p in pairs}
+
+            cs.build_bundle(
+                bundle_dir=comp_bundle,
+                captions_path=comp_caps,
+                icon_path=icon,
+                repo_root=comp_bundle,
+                style=style,
+                screenshot_ocr="require",
+                screenshot_ocr_extractor=clean_compose_ocr,
+            )
+            self.assertEqual(len(seen_compose_paths), 2)
+            self.assertTrue(all("android" not in str(p) for p in seen_compose_paths))
+
+            sentinel = comp_bundle / "upload/App Store/iPhone 6.3 inch - English/1.png"
+            before = sentinel.read_bytes()
+
+            def dirty_compose_ocr(pairs: Any) -> dict[Path, list[str]]:
+                return {
+                    p: (["Free, works offline"] if "ipad" in str(p) else ["Clean"])
+                    for _loc, p in pairs
+                }
+
+            with self.assertRaisesRegex(ValueError, "Guideline 2.3.7"):
+                cs.build_bundle(
+                    bundle_dir=comp_bundle,
+                    captions_path=comp_caps,
+                    icon_path=icon,
+                    repo_root=comp_bundle,
+                    style=style,
+                    screenshot_ocr="auto",
+                    screenshot_ocr_extractor=dirty_compose_ocr,
+                )
+            self.assertEqual(sentinel.read_bytes(), before)
+
+            comp_warnings: list[str] = []
+            comp_res = cs.build_bundle(
+                bundle_dir=comp_bundle,
+                captions_path=comp_caps,
+                icon_path=icon,
+                repo_root=comp_bundle,
+                style=style,
+                screenshot_ocr="warn",
+                screenshot_ocr_extractor=dirty_compose_ocr,
+                warn=comp_warnings.append,
+            )
+            self.assertEqual(len(comp_res["warnings"]), 1)
+            self.assertEqual(comp_warnings, comp_res["warnings"])
+
+            # Real end-to-end OCR smoke test on a rendered PNG with no mocked extractor:
+            # if macOS Vision or tesseract is active, it must catch "Free, works offline";
+            # otherwise it must emit a non-empty skip warning (never silent pass).
+            from PIL import ImageDraw, ImageFont
+
+            real_png = root / "real_ocr_shot.png"
+            img = Image.new("RGB", (800, 260), (248, 246, 240))
+            draw = ImageDraw.Draw(img)
+            font = ImageFont.truetype(find_test_font(), 48)
+            draw.text((40, 40), "PP-OCRv6", fill=(20, 20, 20), font=font)
+            draw.text((40, 130), "Free, works offline", fill=(20, 20, 20), font=font)
+            img.save(real_png)
+            real_res = asp.scan_app_store_screenshots(
+                [("en", "real_ocr_shot.png", real_png)], mode="auto"
+            )
+            if real_res.backend is not None:
+                self.assertEqual(len(real_res.violations), 1)
+                self.assertEqual(real_res.violations[0].match.lower(), "free")
+            else:
+                self.assertTrue(real_res.warnings)
+
         # Direct script invocation works even when the store_listing package is absent from sys.path
         # (exercises the non-package sibling import branch under uv run).
         src_dir = Path(ssl.__file__).resolve().parent

@@ -74,9 +74,11 @@ does.
   screenshots (Guideline 2.3.7).** Never put prices, currency amounts, "free"
   (`無料`, `Free`, `免费`, `免費`), or discount/sale terms (`割引`, `セール`,
   `discount`, `sale`, `半額`, `限免`, `优惠价`) in App Store Name, Subtitle,
-  Keywords, Promotional text, or screenshot captions (`captions.json`). Explain
-  free tiers or pricing strictly in the App Store **Description** (`説明` /
-  `Description` / `描述`).
+  Keywords, Promotional text, screenshot captions (`captions.json`), **or
+  in-app UI text visible inside App Store screenshots** (for example, `"Free,
+  works offline"` / `"無料、オフライン対応"` on a Settings screen, or IAP pack
+  prices). Explain free tiers or pricing strictly in the App Store
+  **Description** (`説明` / `Description` / `描述`).
 - **Brand and service names stay as the app's guide spells them** in every
   language.
 - **AI apps say that replies can be inaccurate or objectionable** and how to
@@ -145,9 +147,16 @@ break:
 - **Promotional text** can change without a release; put time-bound news
   there rather than in the description, without price, "free" or discount
   references.
-- **Screenshot captions (`captions.json`)** are rendered onto App Store
-  screenshots, so Guideline 2.3.7 applies to `captions` too: avoid `無料` /
-  `Free` / `免费` / `免費` and any price or discount phrasing. Google Play-only
-  `feature_captions` are exempt from this App Store rule.
+- **Screenshots (`captions.json` and in-app UI text):** Guideline 2.3.7 applies
+  to everything visible in an App Store screenshot—both the caption banner and
+  the captured app UI inside the device frame. Avoid `無料` / `Free` / `免费` /
+  `免費` and any price or discount wording in `captions.json` and omit or
+  reframe screens whose UI displays `"Free"` / `"無料"` or IAP prices.
+  `store-listing-compose` and `store-listing-sync` run local OCR on App Store
+  screenshots (macOS Vision or `tesseract`, controlled via
+  `--screenshot-ocr auto|require|warn|off`; use `warn` when a sample document
+  such as a scanned utility bill legitimately shows currency figures). Google
+  Play-only `feature_captions` and Android screenshots are exempt from this
+  App Store rule.
 - **Release notes** are grouped as new features, improvements and fixes.
   Google Play allows 500 characters.

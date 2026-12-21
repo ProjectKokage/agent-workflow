@@ -48,9 +48,9 @@ store-listing-sync --bundle-dir BUNDLE --store app-store --mode apply
 | `--secrets-dir`, `$STORE_SECRETS_DIR`, or explicit `--asc-key` / `--play-service-account` | App Store Connect `.p8` key with `asc_issuer_id.txt` (or `--asc-key-id` / `--asc-issuer-id`); Google Play service account `.json` |
 
 The tool keeps the store rules: field limits, App Store keyword separators,
-App Store Guideline 2.3.7 metadata and screenshot-caption price/free bans,
-image sizes and counts, and Apple names that Google Play listings must not use.
-Each app keeps its own rules in `store/listing_rules.json`:
+App Store Guideline 2.3.7 metadata, caption, and screenshot-OCR price/free
+checks, image sizes and counts, and Apple names that Google Play listings must
+not use. Each app keeps its own rules in `store/listing_rules.json`:
 
 ```json
 {
@@ -85,9 +85,21 @@ Every key except `schemaVersion` is optional, and unknown keys are refused.
   Name, Subtitle, Keywords, Promotional text, and `BUNDLE/captions.json`
   `captions` (when present, for `--store all` and `--store app-store`; skipped
   for `--store google-play`); `store-listing-compose` refuses them in
-  `captions.json` `captions`. Describe pricing or free features in the App
-  Store Description instead. App Store `Description` and `What's New`, Google
-  Play `feature_captions`, and Google Play listing fields are exempt.
+  `captions.json` `captions`. Both tools also scan App Store screenshot images
+  (`raw/iphone` and `raw/ipad` in `store-listing-compose`; `upload/App Store/`
+  in `store-listing-sync`) with local OCR—Apple Vision via `swiftc`/`swift` on
+  macOS, falling back to `tesseract` for locales whose traineddata is
+  installed—to catch in-app UI text such as `"Free, works offline"` or
+  `"無料、オフライン対応"`. Control OCR behavior with
+  `--screenshot-ocr auto|require|warn|off` (default `auto`: fails closed on
+  matches, warns to stderr when no OCR backend or locale traineddata is
+  available; `require` fails closed unless every App Store screenshot is
+  scanned; `warn` prints Guideline 2.3.7 matches as warnings without failing,
+  useful when sample content such as a scanned utility bill legitimately shows
+  currency amounts; `off` skips OCR). Describe pricing or free features in the
+  App Store Description instead. App Store `Description` and `What's New`,
+  Google Play `feature_captions`, Android captures, and Google Play listing
+  fields are exempt.
 - **Play-only exclusions.** The tool refuses Apple names (`Apple`, `iPhone`,
   `iPad`, `iPadOS`, `iOS`, `macOS`, `Mac`, `HomeKit`, `offer code`,
   `オファーコード`, `VoiceOver`) in Google Play text. Put any app-specific
@@ -154,12 +166,14 @@ ignored. A count header may carry a note after the count, such as
   `--captions PATH` (default `BUNDLE/captions.json`), `--icon PATH`
   (overrides `compose.icon`), `--repo-root DIR` (default current directory),
   `--allow-partial` (continue when some raw captures are missing),
-  `--allow-fallback-font`.
+  `--allow-fallback-font`, `--screenshot-ocr auto|require|warn|off` (default
+  `auto`).
 - **`store-listing-sync`:** `--bundle-dir DIR` (required),
   `--mode check|dry-run|apply|verify` (default `check`),
   `--store all|app-store|google-play` (default `all`),
   `--version X.Y.Z`, `--repo-root DIR`, `--update-counts` (rewrite `(N/LIMIT)`
-  counts in `listing_copy.md`),
+  counts in `listing_copy.md`), `--screenshot-ocr auto|require|warn|off`
+  (default `auto`),
   `--secrets-dir DIR`, `--asc-key PATH`, `--asc-key-id ID`,
   `--asc-issuer-id UUID|PATH`, `--play-service-account PATH`,
   `--ios-bundle-id ID`, `--android-package ID`, `--marketing-origin URL`,
