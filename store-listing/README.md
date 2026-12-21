@@ -93,10 +93,10 @@ Every key except `schemaVersion` is optional, and unknown keys are refused.
   `"無料、オフライン対応"`. Control OCR behavior with
   `--screenshot-ocr auto|require|warn|off` (default `auto`: fails closed on
   matches, warns to stderr when no OCR backend or locale traineddata is
-  available; `require` fails closed unless every App Store screenshot is
-  scanned; `warn` prints Guideline 2.3.7 matches as warnings without failing,
-  useful when sample content such as a scanned utility bill legitimately shows
-  currency amounts; `off` skips OCR). Describe pricing or free features in the
+  available or when individual screenshots fail OCR; `require` fails closed
+  unless every App Store screenshot is scanned; `warn` prints Guideline 2.3.7
+  matches as warnings without failing, useful when sample content such as a
+  scanned utility bill legitimately shows currency amounts; `off` skips OCR). Describe pricing or free features in the
   App Store Description instead. App Store `Description` and `What's New`,
   Google Play `feature_captions`, Android captures, and Google Play listing
   fields are exempt.

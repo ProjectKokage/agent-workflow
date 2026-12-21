@@ -2738,6 +2738,8 @@ class StoreListingUnitTests(unittest.TestCase):
             "Sales report and wholesale tracker",
             "Point of sale terminal guide",
             "Point-of-sale terminal guide",
+            "Point–of–sale terminal guide",
+            "Point‐of‐sale terminal guide",
             "Point of\nsale terminal guide",
             "①円グラフで栄養を確認",
             "②元のページをすぐ開ける",
@@ -2962,6 +2964,11 @@ class StoreListingUnitTests(unittest.TestCase):
             (["Try for Free", "Text recognition"], "Free"),
             # "Point of" + "sale, Free today" skips exempt "sale" but still catches "Free".
             (["Point of", "sale, Free today"], "Free"),
+            # "Point of" + "sale ..." must still scan the adjacent wrapped line pair.
+            (["Point of", "sale 50%", "off today"], "50% off"),
+            (["Point of", "sale — no", "cost"], "no cost"),
+            (["Point of", "sale $", "4.99"], "$ 4.99"),
+            (["Point of", "sale 500", "円"], "500 円"),
         ):
             with self.subTest(lines=lines):
                 hit = asp.scan_ocr_lines_for_price_reference(lines)
@@ -2974,6 +2981,7 @@ class StoreListingUnitTests(unittest.TestCase):
             ["Ad-", "free reading"],
             ["Hands-", "free voice chat"],
             ["Point of", "sale terminal"],
+            ["Point of", "sale and Point of", "sale"],
             ["100%", "offline on your device"],
             [],
         ):
@@ -3045,6 +3053,65 @@ class StoreListingUnitTests(unittest.TestCase):
                 mode="auto",
                 extractor=lambda _pairs: {p_en: ["clean"]},
             )
+
+        # Cached swiftc compile failure must NOT repeatedly invoke swift on PATH,
+        # and partial Vision failures must report the caller's full screenshot label.
+        with (
+            mock.patch.object(asp.sys, "platform", "darwin"),
+            mock.patch.object(asp, "_ensure_vision_helper_binary", return_value=None),
+            mock.patch.object(asp, "_VISION_COMPILE_ERROR", "xcode license required"),
+            mock.patch.object(asp.shutil, "which", return_value="/usr/bin/swift") as which_mock,
+            mock.patch.object(
+                asp,
+                "_run_tesseract_ocr",
+                return_value=({("en", p_en): ["Clean"], ("ja", p_ja): ["Clean"]}, []),
+            ),
+        ):
+            fallback_res = asp.scan_app_store_screenshots(targets, mode="auto")
+            self.assertEqual(fallback_res.backend, "tesseract")
+            which_mock.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as td_vision:
+            r_vis = Path(td_vision)
+            shot_a = r_vis / "a.png"
+            shot_b = r_vis / "b.png"
+            shot_a.write_bytes(b"a")
+            shot_b.write_bytes(b"b")
+            partial_json = json.dumps(
+                [
+                    {"index": 0, "path": str(shot_a.resolve()), "lines": ["無料、オフライン対応"]},
+                    {"index": 1, "path": str(shot_b.resolve()), "lines": [], "ocrError": "vision err"},
+                ],
+                ensure_ascii=False,
+            )
+            fake_bin = r_vis / "fake_vision"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            with (
+                mock.patch.object(asp.sys, "platform", "darwin"),
+                mock.patch.object(asp, "_ensure_vision_helper_binary", return_value=fake_bin),
+                mock.patch.object(
+                    asp.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        args=[str(fake_bin)], returncode=0, stdout=partial_json, stderr=""
+                    ),
+                ) as run_mock,
+            ):
+                partial_res = asp.scan_app_store_screenshots(
+                    [
+                        ("ja", "App Store/iPhone 6.3 inch - Japanese/1.png", shot_a),
+                        ("en", "App Store/iPad 13 inch - English/1.png", shot_b),
+                    ],
+                    mode="auto",
+                )
+                self.assertEqual(partial_res.backend, "apple-vision")
+                self.assertEqual(len(partial_res.violations), 1)
+                self.assertEqual(partial_res.violations[0].match, "無料")
+                self.assertEqual(len(partial_res.warnings), 1)
+                self.assertIn("App Store/iPad 13 inch - English/1.png", partial_res.warnings[0])
+                # Verify UTF-8 decoding is explicitly requested (safe under LC_ALL=C).
+                self.assertEqual(run_mock.call_args.kwargs.get("encoding"), "utf-8")
+                self.assertEqual(run_mock.call_args.kwargs.get("errors"), "replace")
 
         # Sync and compose integration with injected deterministic OCR extractor.
         cfg = make_test_config()

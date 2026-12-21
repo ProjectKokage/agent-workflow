@@ -154,9 +154,11 @@ break:
   reframe screens whose UI displays `"Free"` / `"無料"` or IAP prices.
   `store-listing-compose` and `store-listing-sync` run local OCR on App Store
   screenshots (macOS Vision or `tesseract`, controlled via
-  `--screenshot-ocr auto|require|warn|off`; use `warn` when a sample document
-  such as a scanned utility bill legitimately shows currency figures). Google
-  Play-only `feature_captions` and Android screenshots are exempt from this
-  App Store rule.
+  `--screenshot-ocr auto|require|warn|off`; default `auto` fails on matches and
+  warns when local OCR is unavailable or partial, `require` fails closed unless
+  every App Store screenshot is scanned, and `warn` reports matches without
+  failing when a sample document such as a scanned utility bill legitimately
+  shows currency figures). Google Play-only `feature_captions` and Android
+  screenshots are exempt from this App Store rule.
 - **Release notes** are grouped as new features, improvements and fixes.
   Google Play allows 500 characters.

@@ -60,7 +60,7 @@ APP_STORE_PRICE_REFERENCE_RE = re.compile(
     r"(?!\s+up(?![A-Za-z])(?!\s+to(?![A-Za-z])))"
     r"|(?<![A-Za-z])free(?:mium|ware)(?![A-Za-z])"
     r"|(?<![A-Za-z])discount(?:ed|s)?(?![A-Za-z])"
-    r"|(?<![A-Za-z])(?<!point of )(?<!point-of-)sale(?![A-Za-z])"
+    rf"|(?<![A-Za-z])(?<!point of )(?<!point[{_COMPOUND_HYPHEN_CHARS}]of[{_COMPOUND_HYPHEN_CHARS}])sale(?![A-Za-z])"
     rf"|(?<![A-Za-z])(?:no|zero)[{_COMPOUND_HYPHEN_CHARS}\s]+(?:costs?|charges?|fees?)(?![A-Za-z])"
     # Percent-off discounts (EN & JA; avoids 100% offline / 100%オフライン)
     rf"|(?<![\d.])\d+(?:\.\d+)?\s*%[{_DASH_CHARS}\s]*(?:off(?![A-Za-z])|オフ(?![ァ-ヶー]))"
@@ -280,20 +280,25 @@ def scan_ocr_lines_for_price_reference(lines: Sequence[str]) -> tuple[str, str] 
     logical = _fold_hyphen_wrapped_lines(lines)
     for i, line in enumerate(logical):
         match = find_app_store_price_reference(line)
+        point_of_exempt = False
         if match is not None:
-            # Preserve the multi-word "Point of" + "sale" exemption when line-wrapped.
+            # Preserve the multi-word "Point of" + "sale" exemption when line-wrapped,
+            # without letting an earlier line's leading "sale" leak into this check.
             if i > 0:
                 prev_norm = _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFKC", logical[i - 1])).strip()
                 cur_norm = _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFKC", line)).strip()
                 if _POINT_OF_END_RE.search(prev_norm) and _SALE_START_RE.match(cur_norm):
-                    ctx_match = find_app_store_price_reference(f"{logical[i - 1]} {line}")
+                    ctx_match = find_app_store_price_reference(f"Point of {line}")
                     if ctx_match is None:
-                        continue
-                    return ctx_match, _truncate_snippet(line)
-            return match, _truncate_snippet(line)
+                        point_of_exempt = True
+                    else:
+                        return ctx_match, _truncate_snippet(line)
+            if not point_of_exempt:
+                return match, _truncate_snippet(line)
         if i + 1 < len(logical) and find_app_store_price_reference(logical[i + 1]) is None:
             pair = f"{line} {logical[i + 1]}"
-            pair_match = find_app_store_price_reference(pair)
+            check_pair = f"Point of {pair}" if point_of_exempt else pair
+            pair_match = find_app_store_price_reference(check_pair)
             if pair_match is not None:
                 return pair_match, _truncate_snippet(pair)
     return None
@@ -329,7 +334,8 @@ def _ensure_vision_helper_binary() -> Path | None:
                     str(bin_path),
                 ],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=60.0,
                 check=False,
             )
@@ -347,14 +353,19 @@ def _ensure_vision_helper_binary() -> Path | None:
 
 def _run_apple_vision_ocr(
     targets: Sequence[tuple[str, Path]],
+    *,
+    labels: dict[tuple[str, Path], str] | None = None,
 ) -> tuple[dict[tuple[str, Path], list[str]], list[str]]:
     if sys.platform != "darwin":
         raise ScreenshotOcrUnavailableError("Apple Vision OCR is only available on macOS")
     helper_bin = _ensure_vision_helper_binary()
+    if helper_bin is None and _VISION_COMPILE_ERROR is not None:
+        raise ScreenshotOcrUnavailableError(
+            f"macOS Vision OCR compiler failed ({_VISION_COMPILE_ERROR})"
+        )
     swift_bin = None if helper_bin is not None else shutil.which("swift")
     if helper_bin is None and swift_bin is None:
-        detail = f" ({_VISION_COMPILE_ERROR})" if _VISION_COMPILE_ERROR else ""
-        raise ScreenshotOcrUnavailableError(f"macOS Swift toolchain not available for Vision OCR{detail}")
+        raise ScreenshotOcrUnavailableError("macOS Swift toolchain not available for Vision OCR")
 
     resolved_pairs = [(loc, path, str(path.resolve())) for loc, path in targets]
     manifest = [{"locale": loc, "path": resolved} for loc, _path, resolved in resolved_pairs]
@@ -377,7 +388,8 @@ def _run_apple_vision_ocr(
             res = subprocess.run(
                 cmd,
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_s,
                 check=False,
             )
@@ -407,7 +419,7 @@ def _run_apple_vision_ocr(
             by_index[entry["index"]] = entry
 
     texts: dict[tuple[str, Path], list[str]] = {}
-    ocr_failures: list[tuple[Path, str]] = []
+    ocr_failures: list[tuple[tuple[str, Path], str]] = []
     for idx, (loc, orig_path, _resolved) in enumerate(resolved_pairs):
         entry = by_index.get(idx)
         if entry is None:
@@ -417,7 +429,7 @@ def _run_apple_vision_ocr(
             raise ScreenshotOcrError(f"macOS Vision OCR could not decode {orig_path}: {decode_err}")
         ocr_err = entry.get("ocrError")
         if isinstance(ocr_err, str) and ocr_err:
-            ocr_failures.append((orig_path, ocr_err))
+            ocr_failures.append(((loc, orig_path), ocr_err))
             continue
         raw_lines = entry.get("lines")
         if not isinstance(raw_lines, list) or not all(isinstance(line, str) for line in raw_lines):
@@ -429,10 +441,13 @@ def _run_apple_vision_ocr(
         raise ScreenshotOcrUnavailableError(
             f"macOS Vision OCR unavailable ({sample}); ensure Vision services are accessible"
         )
-    warnings = [
-        f"WARNING: App Store Guideline 2.3.7 screenshot OCR failed on {path.name} ({_truncate_snippet(err)})"
-        for path, err in ocr_failures
-    ]
+    warnings: list[str] = []
+    for key, err in ocr_failures:
+        _loc, path = key
+        display = (labels or {}).get(key) or f"{path.parent.name}/{path.name}"
+        warnings.append(
+            f"WARNING: App Store Guideline 2.3.7 screenshot OCR failed on [{display}] ({_truncate_snippet(err)})"
+        )
     return texts, warnings
 
 
@@ -441,7 +456,8 @@ def _tesseract_installed_langs(tesseract_bin: str) -> set[str]:
         res = subprocess.run(
             [tesseract_bin, "--list-langs"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15.0,
             check=False,
         )
@@ -492,7 +508,8 @@ def _run_tesseract_ocr(
             res = subprocess.run(
                 [tesseract_bin, str(path.resolve()), "stdout", "-l", lang_arg],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30.0,
                 check=False,
             )
@@ -546,11 +563,13 @@ def scan_app_store_screenshots(
     # Deduplicate by (locale, path) in order so each locale+image pair is OCR'd at most once.
     ordered_pairs: list[tuple[str, Path]] = []
     seen_pairs: set[tuple[str, Path]] = set()
-    for loc, _label, path in targets:
+    labels_by_pair: dict[tuple[str, Path], str] = {}
+    for loc, label, path in targets:
         pair = (loc, path)
         if pair not in seen_pairs:
             seen_pairs.add(pair)
             ordered_pairs.append(pair)
+            labels_by_pair[pair] = label
 
     backend: str | None = None
     texts: dict[tuple[str, Path], list[str]] = {}
@@ -570,7 +589,7 @@ def scan_app_store_screenshots(
         unavailable_reasons: list[str] = []
         if sys.platform == "darwin":
             try:
-                texts, warnings = _run_apple_vision_ocr(ordered_pairs)
+                texts, warnings = _run_apple_vision_ocr(ordered_pairs, labels=labels_by_pair)
                 backend = "apple-vision"
             except ScreenshotOcrUnavailableError as exc:
                 unavailable_reasons.append(str(exc))
